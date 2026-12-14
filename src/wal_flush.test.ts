@@ -146,7 +146,13 @@ describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
 				wal: wal_bytes(ws.db),
 				rows: rows(ws.db),
 				flush: records(ws.log).map((r) => r.flush),
-			}).toEqual({ wal: 0, rows: ROWS, flush: ["checkpoint"] });
+				passive: records(ws.log)[0]?.passive,
+			}).toMatchObject({
+				wal: 0,
+				rows: ROWS,
+				flush: ["checkpoint"],
+				passive: { busy: 0 },
+			});
 		} finally {
 			rmSync(ws.dir, { recursive: true, force: true });
 		}
@@ -168,15 +174,17 @@ describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
 		}
 	});
 
-	test("given a log no larger than the floor: should leave it and record nothing", () => {
+	test("given a log no larger than the floor: should leave it and record the skip", () => {
 		const ws = make_workspace();
 		try {
 			const before = wal_bytes(ws.db);
 			flush(ws, before);
-			expect({ wal: wal_bytes(ws.db), records: records(ws.log) }).toEqual({
-				wal: before,
-				records: [],
-			});
+			expect({ wal: wal_bytes(ws.db), records: records(ws.log) }).toMatchObject(
+				{
+					wal: before,
+					records: [{ flush: "skipped", why: "log is at or below the floor" }],
+				},
+			);
 		} finally {
 			rmSync(ws.dir, { recursive: true, force: true });
 		}
@@ -200,6 +208,59 @@ describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
 			rmSync(ws.dir, { recursive: true, force: true });
 		}
 	});
+
+	test("given a reader holding a snapshot: should bound the truncate wait below the writer timeout", async () => {
+		const ws = make_workspace();
+		const ready = join(ws.dir, "snapshot-ready");
+		const reader = spawn(
+			process.execPath,
+			[
+				"-e",
+				`
+const { DatabaseSync } = require("node:sqlite");
+const c = new DatabaseSync(process.argv[1]);
+c.exec("BEGIN");
+c.prepare("SELECT count(*) FROM t").get();
+require("node:fs").writeFileSync(process.argv[2], "");
+setInterval(() => {}, 60000);
+`,
+				ws.db,
+				ready,
+			],
+			{ stdio: "ignore" },
+		);
+		try {
+			const deadline = Date.now() + 5000;
+			while (!existsSync(ready) && Date.now() < deadline) await wait(10);
+			expect(existsSync(ready)).toBe(true);
+			const writer = spawnSync(
+				process.execPath,
+				[
+					"-e",
+					`
+const { DatabaseSync } = require("node:sqlite");
+const c = new DatabaseSync(process.argv[1]);
+c.exec("PRAGMA wal_autocheckpoint=0");
+c.exec("INSERT INTO t VALUES (zeroblob(4096))");
+process.kill(process.pid, "SIGKILL");
+`,
+					ws.db,
+				],
+				{ stdio: "ignore" },
+			);
+			expect(writer.signal).toBe("SIGKILL");
+			const started = performance.now();
+			flush(ws, 0);
+			expect(performance.now() - started).toBeLessThan(4500);
+			expect(records(ws.log)[0]).toMatchObject({
+				flush: "checkpoint",
+				busy: 1,
+			});
+		} finally {
+			reader.kill("SIGKILL");
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	}, 15000);
 
 	test("given a read run that holds the database: should flush the log beside it", async () => {
 		const ws = make_workspace();

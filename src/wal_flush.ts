@@ -11,12 +11,10 @@
  * So, before it signals a write, the runner reads which CodeGraph database the
  * process has open (through `/proc`, Linux only) and the runtime it runs on.
  * Once the process has exited it starts {@link WAL_FLUSH_SCRIPT} on that
- * runtime, detached, at idle IO priority. The script waits until no other
- * CodeGraph write run holds the database, then runs
- * `PRAGMA wal_checkpoint(TRUNCATE)`. Read runs are not waited for: in the
- * failure above they were the ones stuck reading the log, and SQLite's locks
- * keep a checkpoint safe beside them. Each outcome is one JSON line in
- * {@link wal_flush_log_path}.
+ * runtime, detached, at idle IO priority. The script checks for other writes
+ * visible in its process namespace, then copies frames with PASSIVE before a
+ * TRUNCATE with a one-second busy timeout. A writer outside that namespace can
+ * still be active. Each outcome is one JSON line in {@link wal_flush_log_path}.
  */
 
 import { spawn } from "node:child_process";
@@ -121,15 +119,30 @@ const main = async () => {
 		await require("node:timers/promises").setTimeout(1000);
 	}
 	const before = wal_bytes();
-	if (before <= Number(floor)) return;
+	if (before <= Number(floor)) {
+		return record({ flush: "skipped", why: "log is at or below the floor", wal_before: before });
+	}
+	// A rebuild can replace the file while we wait. Do not open a changed target.
+	try {
+		st = fs.statSync(db, { bigint: true });
+	} catch {
+		return record({ flush: "skipped", why: "the database is gone" });
+	}
+	if (String(st.dev) !== dev || String(st.ino) !== ino) {
+		return record({ flush: "skipped", why: "another file is at the database path now" });
+	}
 	const { DatabaseSync } = require("node:sqlite");
 	const started = Date.now();
 	const con = new DatabaseSync(db);
 	try {
-		con.exec("PRAGMA busy_timeout = 60000");
+		// PASSIVE copies frames without waiting for the writer lock. Keep the subsequent
+		// TRUNCATE wait below CodeGraph's 5-second writer busy timeout.
+		const passive = con.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+		con.exec("PRAGMA busy_timeout = 1000");
 		const r = con.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
 		record({
 			flush: "checkpoint",
+			passive,
 			busy: r.busy,
 			log: r.log,
 			checkpointed: r.checkpointed,
@@ -228,6 +241,7 @@ export const start_wal_flush = (target: FlushTarget): void => {
 		const child = spawn(
 			"ionice",
 			[
+				"-t",
 				"-c3",
 				"nice",
 				"-n19",
