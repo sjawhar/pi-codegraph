@@ -118,6 +118,7 @@ codegraph explore "How is authentication established and propagated?" --max-file
 - `project_path` selects a project for applicable actions. It maps to `--path` for graph-query actions and to the CLI's positional path for `status` and index-maintenance actions.
 - Use `help` for the full generated reference, including required and optional fields for every action.
 - CLI actions have a 10-minute deadline. `init`, `index` and `sync` have 30 minutes. At the deadline, the extension requests termination. It kills the CLI if it has not stopped after 15 seconds, then reports a timeout.
+- CodeGraph has no SIGTERM handler for `init`, `index` and `sync`, so a stopped write leaves its write-ahead log (`codegraph.db-wal`), which every later call must read before its first query. On Linux, once such a stopped write has exited and no other write holds the database, the extension runs `PRAGMA wal_checkpoint(TRUNCATE)` on it at idle IO priority, on CodeGraph's own runtime. Each outcome is a JSON line in `$XDG_STATE_HOME/pi-codegraph/wal-flush.jsonl` (default `~/.local/state`).
 
 ## Actions
 

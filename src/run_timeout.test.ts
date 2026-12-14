@@ -1,8 +1,11 @@
+import { spawnSync } from "node:child_process";
 import {
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +13,7 @@ import { delimiter, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { describe, expect, test, vi } from "vitest";
 import { run_codegraph } from "./run";
+import { WAL_FLOOR_BYTES } from "./wal_flush";
 
 describe.skipIf(process.platform === "win32")("run_codegraph", () => {
 	test("given a CLI that ignores termination: should return a deadline error and stop the CLI", async () => {
@@ -56,4 +60,79 @@ setTimeout(() => process.exit(0), 3000);
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}, 8000);
+
+	test.skipIf(process.platform !== "linux")(
+		"given an index the deadline stops with its log unflushed: should flush the log once the CLI has exited",
+		async () => {
+			const dir = mkdtempSync(join(tmpdir(), "codegraph-deadline-wal-"));
+			const ready = join(dir, "ready");
+			const db = join(dir, ".codegraph", "codegraph.db");
+			mkdirSync(join(dir, ".codegraph"));
+			// A CLI that commits frames to the log with the automatic checkpoint off, then
+			// hangs with no SIGTERM handler, as CodeGraph's `index` does.
+			writeFileSync(
+				join(dir, "codegraph"),
+				`#!${process.execPath}
+const { DatabaseSync } = require("node:sqlite");
+const { randomBytes } = require("node:crypto");
+const db = new DatabaseSync(${JSON.stringify(db)});
+db.exec("PRAGMA journal_mode=WAL");
+db.exec("PRAGMA wal_autocheckpoint=0");
+db.exec("CREATE TABLE t (x BLOB)");
+const insert = db.prepare("INSERT INTO t VALUES (?)");
+db.exec("BEGIN");
+for (let i = 0; i < 2000; i++) insert.run(randomBytes(4096));
+db.exec("COMMIT");
+require("node:fs").writeFileSync(${JSON.stringify(ready)}, "");
+setInterval(() => {}, 60_000);
+`,
+				{ mode: 0o700 },
+			);
+			vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH ?? ""}`);
+			vi.stubEnv("TMPDIR", dir);
+			vi.stubEnv("XDG_STATE_HOME", join(dir, "state"));
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const pending = run_codegraph(["index"], dir);
+			try {
+				const ready_by = Date.now() + 5000;
+				while (!existsSync(ready) && Date.now() < ready_by) {
+					await wait(10);
+				}
+				expect(statSync(`${db}-wal`).size).toBeGreaterThan(WAL_FLOOR_BYTES);
+				await vi.advanceTimersByTimeAsync(30 * 60_000);
+				expect((await pending).stdout_head).toMatch(/index.*timed out/i);
+				const log = join(dir, "state", "pi-codegraph", "wal-flush.jsonl");
+				await vi.waitFor(
+					() =>
+						expect(existsSync(log) && readFileSync(log, "utf8")).toMatch(
+							/"flush":"checkpoint"/,
+						),
+					{ timeout: 15_000, interval: 100 },
+				);
+				const rows = spawnSync(
+					process.execPath,
+					[
+						"-e",
+						`const { DatabaseSync } = require("node:sqlite");
+process.stdout.write(String(new DatabaseSync(process.argv[1]).prepare("SELECT count(*) AS n FROM t").get().n));`,
+						db,
+					],
+					{ encoding: "utf8" },
+				).stdout;
+				expect({
+					wal: existsSync(`${db}-wal`) ? statSync(`${db}-wal`).size : 0,
+					rows,
+				}).toEqual({
+					wal: 0,
+					rows: "2000",
+				});
+			} finally {
+				await pending;
+				vi.useRealTimers();
+				vi.unstubAllEnvs();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		30_000,
+	);
 });

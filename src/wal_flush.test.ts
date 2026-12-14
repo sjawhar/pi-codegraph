@@ -1,0 +1,246 @@
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { describe, expect, test } from "vitest";
+import {
+	find_flush_target,
+	WAL_FLOOR_BYTES,
+	WAL_FLUSH_SCRIPT,
+} from "./wal_flush";
+
+const ROWS = 2000;
+
+/**
+ * Commits about 8 MB with SQLite's automatic checkpoint off, then dies by
+ * SIGKILL: the frames stay in the log, as a stopped CodeGraph write leaves them.
+ */
+const KILLED_WRITER = `
+const { DatabaseSync } = require("node:sqlite");
+const { randomBytes } = require("node:crypto");
+const db = new DatabaseSync(process.argv[1]);
+db.exec("PRAGMA journal_mode=WAL");
+db.exec("PRAGMA wal_autocheckpoint=0");
+db.exec("CREATE TABLE IF NOT EXISTS t (x BLOB)");
+const insert = db.prepare("INSERT INTO t VALUES (?)");
+db.exec("BEGIN");
+for (let i = 0; i < ${ROWS}; i++) insert.run(randomBytes(4096));
+db.exec("COMMIT");
+process.kill(process.pid, "SIGKILL");
+`;
+
+const make_workspace = () => {
+	const dir = mkdtempSync(join(tmpdir(), "codegraph-wal-"));
+	const db = join(dir, ".codegraph", "codegraph.db");
+	mkdirSync(join(dir, ".codegraph"));
+	spawnSync(process.execPath, ["-e", KILLED_WRITER, db], { stdio: "ignore" });
+	const st = statSync(db, { bigint: true });
+	return {
+		dir,
+		db,
+		dev: String(st.dev),
+		ino: String(st.ino),
+		log: join(dir, "state", "wal-flush.jsonl"),
+	};
+};
+
+const wal_bytes = (db: string): number => {
+	try {
+		return statSync(`${db}-wal`).size;
+	} catch {
+		return 0;
+	}
+};
+
+const rows = (db: string): number => {
+	const out = spawnSync(
+		process.execPath,
+		[
+			"-e",
+			`const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[1]);
+process.stdout.write(String(db.prepare("SELECT count(*) AS n FROM t").get().n));
+db.close();`,
+			db,
+		],
+		{ encoding: "utf8" },
+	);
+	return Number(out.stdout);
+};
+
+const records = (log: string): Record<string, unknown>[] =>
+	existsSync(log)
+		? readFileSync(log, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as Record<string, unknown>)
+		: [];
+
+const flush = (
+	target: { db: string; dev: string; ino: string; log: string },
+	floor = WAL_FLOOR_BYTES,
+	hold_wait_ms = 0,
+) =>
+	spawnSync(
+		process.execPath,
+		[
+			"-e",
+			WAL_FLUSH_SCRIPT,
+			target.db,
+			target.dev,
+			target.ino,
+			String(floor),
+			target.log,
+			String(hold_wait_ms),
+		],
+		{ stdio: "ignore" },
+	);
+
+const start_holder = async (
+	dir: string,
+	db: string,
+	action: string,
+): Promise<ChildProcess> => {
+	const script = join(dir, "codegraph");
+	const ready = join(dir, "holder-ready");
+	// Holds the database open, listed as a CodeGraph run of `action`, until killed. Two
+	// connections, as CodeGraph's worker threads each hold one.
+	writeFileSync(
+		script,
+		`#!${process.execPath}
+const { DatabaseSync } = require("node:sqlite");
+const connections = [new DatabaseSync(process.argv[3]), new DatabaseSync(process.argv[3])];
+for (const db of connections) db.prepare("SELECT 1").get();
+require("node:fs").writeFileSync(process.argv[4], "");
+setInterval(() => {}, 60_000);
+`,
+		{ mode: 0o700 },
+	);
+	const child = spawn(script, [action, db, ready], { stdio: "ignore" });
+	// The holder writes the file once it has the database open; this waits for that signal.
+	const ready_by = Date.now() + 5000;
+	while (!existsSync(ready) && Date.now() < ready_by) {
+		await wait(10);
+	}
+	return child;
+};
+
+describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
+	test("given a log left by a killed writer: should write it back and truncate it", () => {
+		const ws = make_workspace();
+		try {
+			expect(wal_bytes(ws.db)).toBeGreaterThan(WAL_FLOOR_BYTES);
+			flush(ws);
+			expect({
+				wal: wal_bytes(ws.db),
+				rows: rows(ws.db),
+				flush: records(ws.log).map((r) => r.flush),
+			}).toEqual({ wal: 0, rows: ROWS, flush: ["checkpoint"] });
+		} finally {
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("given another file now at the database path: should leave that file's log", () => {
+		const ws = make_workspace();
+		try {
+			const before = wal_bytes(ws.db);
+			renameSync(ws.db, `${ws.db}.moved`);
+			writeFileSync(ws.db, readFileSync(`${ws.db}.moved`));
+			flush(ws);
+			expect({
+				wal: wal_bytes(ws.db),
+				flush: records(ws.log).map((r) => r.flush),
+			}).toEqual({ wal: before, flush: ["skipped"] });
+		} finally {
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("given a log no larger than the floor: should leave it and record nothing", () => {
+		const ws = make_workspace();
+		try {
+			const before = wal_bytes(ws.db);
+			flush(ws, before);
+			expect({ wal: wal_bytes(ws.db), records: records(ws.log) }).toEqual({
+				wal: before,
+				records: [],
+			});
+		} finally {
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("given a write run that still holds the database: should leave the log and say why", async () => {
+		const ws = make_workspace();
+		const holder = await start_holder(ws.dir, ws.db, "sync");
+		try {
+			const before = wal_bytes(ws.db);
+			flush(ws, WAL_FLOOR_BYTES, 300);
+			expect({
+				wal: wal_bytes(ws.db),
+				why: records(ws.log).map((r) => r.why),
+			}).toEqual({
+				wal: before,
+				why: ["another write run holds the database"],
+			});
+		} finally {
+			holder.kill("SIGKILL");
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("given a read run that holds the database: should flush the log beside it", async () => {
+		const ws = make_workspace();
+		const holder = await start_holder(ws.dir, ws.db, "explore");
+		try {
+			flush(ws, WAL_FLOOR_BYTES, 300);
+			expect(wal_bytes(ws.db)).toBe(0);
+		} finally {
+			holder.kill("SIGKILL");
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
+	test("given a process with CodeGraph's database open: should name the database, its identity and the process's runtime", async () => {
+		const ws = make_workspace();
+		const holder = await start_holder(ws.dir, ws.db, "sync");
+		try {
+			expect(find_flush_target(holder.pid ?? -1)).toEqual({
+				runtime: realpathSync(process.execPath),
+				databases: [{ path: ws.db, dev: ws.dev, ino: ws.ino }],
+			});
+		} finally {
+			holder.kill("SIGKILL");
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("given a process with no CodeGraph database open: should return undefined", () => {
+		const child = spawn(
+			process.execPath,
+			["-e", "setTimeout(() => {}, 60_000)"],
+			{
+				stdio: "ignore",
+			},
+		);
+		try {
+			expect(find_flush_target(child.pid ?? -1)).toBeUndefined();
+		} finally {
+			child.kill("SIGKILL");
+		}
+	});
+});

@@ -11,6 +11,11 @@ import { randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+	type FlushTarget,
+	find_flush_target,
+	start_wal_flush,
+} from "./wal_flush";
 
 /** Shape returned by the streaming runner. */
 export type RunnerResult = {
@@ -22,6 +27,7 @@ export type RunnerResult = {
 
 /** Minimal type shape for spawn() result so `as unknown as` avoids @types/node version-specific narrowing. */
 type ChildProcessHandle = {
+	pid?: number;
 	stdout: OutputStream | null;
 	stderr: OutputStream | null;
 	exitCode: number | null;
@@ -73,6 +79,8 @@ export const run_codegraph = (
 		const rand = randomBytes(RANDOM_BYTES_LENGTH).toString("hex");
 		const action =
 			args.length > 0 && typeof args[0] === "string" ? args[0] : "unknown";
+		const write_action =
+			action === "init" || action === "index" || action === "sync";
 		const temp_file_path = join(
 			tmpdir(),
 			`codegraph-${action}-${ts}-${rand}.txt`,
@@ -82,6 +90,8 @@ export const run_codegraph = (
 		let stderr = "";
 		let stop_message: string | undefined;
 		let force_stop: NodeJS.Timeout | undefined;
+		// The database a stopped write had open: flushed once the CLI is gone (wal_flush.ts).
+		let flush_target: FlushTarget | undefined;
 		let settled = false;
 
 		const file_stream = createWriteStream(temp_file_path, { flags: "w" });
@@ -106,6 +116,10 @@ export const run_codegraph = (
 			stdio: ["ignore", "pipe", "pipe"],
 		}) as unknown as ChildProcessHandle;
 		const stopped = (message: string, forced = false): void => {
+			if (flush_target !== undefined) {
+				start_wal_flush(flush_target);
+				flush_target = undefined;
+			}
 			settle(
 				{
 					stdout_head: message,
@@ -132,13 +146,13 @@ export const run_codegraph = (
 				stopped(message, true);
 			}, STOP_GRACE_MS);
 			if (child.exitCode === null && child.signalCode === null) {
+				if (write_action && child.pid !== undefined) {
+					flush_target = find_flush_target(child.pid);
+				}
 				child.kill("SIGTERM");
 			}
 		};
-		const deadline_ms =
-			action === "init" || action === "index" || action === "sync"
-				? INDEX_DEADLINE_MS
-				: READ_DEADLINE_MS;
+		const deadline_ms = write_action ? INDEX_DEADLINE_MS : READ_DEADLINE_MS;
 		const deadline = setTimeout(() => {
 			stop(
 				`CodeGraph ${action} timed out after ${deadline_ms / 60_000} minutes.`,
