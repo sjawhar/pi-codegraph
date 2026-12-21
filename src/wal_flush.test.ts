@@ -280,7 +280,7 @@ describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
 		const ws = make_workspace();
 		const holder = await start_holder(ws.dir, ws.db, "sync");
 		try {
-			expect(find_flush_target(holder.pid ?? -1)).toEqual({
+			expect(await find_flush_target(holder.pid ?? -1)).toEqual({
 				runtime: realpathSync(process.execPath),
 				databases: [{ path: ws.db, dev: ws.dev, ino: ws.ino }],
 			});
@@ -290,7 +290,7 @@ describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
 		}
 	});
 
-	test("given a process with no CodeGraph database open: should return undefined", () => {
+	test("given a process with no CodeGraph database open: should return undefined", async () => {
 		const child = spawn(
 			process.execPath,
 			["-e", "setTimeout(() => {}, 60_000)"],
@@ -299,7 +299,7 @@ describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
 			},
 		);
 		try {
-			expect(find_flush_target(child.pid ?? -1)).toBeUndefined();
+			expect(await find_flush_target(child.pid ?? -1)).toBeUndefined();
 		} finally {
 			child.kill("SIGKILL");
 		}

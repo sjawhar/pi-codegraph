@@ -18,13 +18,7 @@
  */
 
 import { spawn } from "node:child_process";
-import {
-	mkdirSync,
-	readdirSync,
-	readFileSync,
-	readlinkSync,
-	statSync,
-} from "node:fs";
+import { mkdir, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
@@ -165,23 +159,23 @@ export const wal_flush_log_path = (): string =>
 		"wal-flush.jsonl",
 	);
 
-const open_databases = (pid: number): OpenDatabase[] => {
+const open_databases = async (pid: number): Promise<OpenDatabase[]> => {
 	const fd_dir = `/proc/${pid}/fd`;
 	let fds: string[];
 	try {
-		fds = readdirSync(fd_dir);
+		fds = await readdir(fd_dir);
 	} catch {
 		return [];
 	}
 	const found: OpenDatabase[] = [];
 	for (const fd of fds) {
 		try {
-			const path = readlinkSync(join(fd_dir, fd));
+			const path = await readlink(join(fd_dir, fd));
 			// A deleted file reads "<path> (deleted)", so it never matches.
 			if (basename(path) !== DATABASE_FILENAME) {
 				continue;
 			}
-			const st = statSync(join(fd_dir, fd), { bigint: true });
+			const st = await stat(join(fd_dir, fd), { bigint: true });
 			const dev = String(st.dev);
 			const ino = String(st.ino);
 			// Each of CodeGraph's worker threads holds a connection: one flush per file.
@@ -195,9 +189,9 @@ const open_databases = (pid: number): OpenDatabase[] => {
 	return found;
 };
 
-const child_pids = (pid: number): number[] => {
+const child_pids = async (pid: number): Promise<number[]> => {
 	try {
-		return readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8")
+		return (await readFile(`/proc/${pid}/task/${pid}/children`, "utf8"))
 			.split(" ")
 			.filter((field) => field !== "")
 			.map(Number);
@@ -211,14 +205,17 @@ const child_pids = (pid: number): number[] => {
  * runtime of the process holding it: the CLI may run under a launcher that
  * does not exec. Undefined when neither has one open, or off Linux.
  */
-export const find_flush_target = (pid: number): FlushTarget | undefined => {
-	for (const candidate of [pid, ...child_pids(pid)]) {
-		const databases = open_databases(candidate);
+export const find_flush_target = async (
+	pid: number,
+): Promise<FlushTarget | undefined> => {
+	if (process.platform !== "linux") return undefined;
+	for (const candidate of [pid, ...(await child_pids(pid))]) {
+		const databases = await open_databases(candidate);
 		if (databases.length === 0) {
 			continue;
 		}
 		try {
-			return { runtime: readlinkSync(`/proc/${candidate}/exe`), databases };
+			return { runtime: await readlink(`/proc/${candidate}/exe`), databases };
 		} catch {
 			return undefined;
 		}
@@ -230,10 +227,10 @@ export const find_flush_target = (pid: number): FlushTarget | undefined => {
  * Starts the flush of each database in `target`, detached and at idle IO
  * priority, so it outlives the tool call and the session that made it.
  */
-export const start_wal_flush = (target: FlushTarget): void => {
+export const start_wal_flush = async (target: FlushTarget): Promise<void> => {
 	const log = wal_flush_log_path();
 	try {
-		mkdirSync(dirname(log), { recursive: true });
+		await mkdir(dirname(log), { recursive: true });
 	} catch {
 		// The flush records nothing then; it still runs.
 	}
