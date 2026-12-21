@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as wait } from "node:timers/promises";
+import { cli_command } from "./cli_command";
 import {
 	busy_message,
 	describe_holder,
@@ -249,6 +250,19 @@ export const run_codegraph = (
 					await wait(POLL_MS, undefined, { signal: background.signal });
 				}
 			}
+			if (background.signal.aborted) return;
+			const quiet_write =
+				write_action &&
+				(target.args.includes("-q") || target.args.includes("--quiet"));
+			const cli_args = quiet_write
+				? target.args.filter((arg) => arg !== "-q" && arg !== "--quiet")
+				: target.args;
+			const cli = await cli_command(
+				cli_args,
+				working_dir,
+				target.env ?? process.env,
+				background.signal,
+			);
 			if (alias)
 				await refuse_ancestor_index(
 					alias.temporary,
@@ -265,15 +279,9 @@ export const run_codegraph = (
 			output.on("error", () => {
 				output.destroy();
 			});
-			const quiet_write =
-				write_action &&
-				(target.args.includes("-q") || target.args.includes("--quiet"));
-			const cli_args = quiet_write
-				? target.args.filter((arg) => arg !== "-q" && arg !== "--quiet")
-				: target.args;
-			const running = spawn("codegraph", cli_args, {
+			const running = spawn(cli.executable, cli.args, {
 				cwd: working_dir,
-				env: target.env,
+				env: cli.env,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 			child = running;
