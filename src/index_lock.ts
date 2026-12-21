@@ -114,15 +114,33 @@ export async function read_holder(
 	writer = false,
 ): Promise<LockHolder | undefined> {
 	const record = await lock_record(join(directory, "codegraph.lock"));
-	const file = record && pid_holder(record);
-	const rebuild = await marker_holder(join(directory, "rebuild.pid"));
+	const file = record && (await live_holder(pid_holder(record)));
+	const rebuild = await live_holder(
+		await marker_holder(join(directory, "rebuild.pid")),
+	);
 	if (file && rebuild && file.pid === rebuild.pid)
 		return { ...file, action: rebuild.action };
 	return (
 		file ??
 		rebuild ??
-		(writer ? await marker_holder(join(directory, "writer.pid")) : undefined)
+		(writer
+			? await live_holder(await marker_holder(join(directory, "writer.pid")))
+			: undefined)
 	);
+}
+
+async function live_holder(holder: LockHolder | undefined) {
+	if (holder?.pid !== undefined && (await pid_reused(holder.pid, holder.since)))
+		return undefined;
+	return holder;
+}
+
+export async function reused_lock_pid(directory: string) {
+	const record = await lock_record(join(directory, "codegraph.lock"));
+	const holder = record && pid_holder(record);
+	if (holder?.pid !== undefined && (await pid_reused(holder.pid, holder.since)))
+		return holder.pid;
+	return undefined;
 }
 
 export type HolderObservation = {
@@ -167,6 +185,7 @@ export const NATIVE_LOCK_REFUSAL =
 	/CodeGraph database is locked by another process|Could not acquire file lock|Sync could not acquire the file lock|(?:Another|An) index rebuild is (?:already )?in progress|CodeGraph writer lock held by/i;
 
 async function pid_reused(pid: number, mtime: number) {
+	if (Date.now() - mtime <= PID_REUSE_TOLERANCE_MS) return false;
 	// Linux exports starttime in 100 user ticks per second on these architectures.
 	if (
 		process.platform !== "linux" ||
@@ -195,33 +214,40 @@ export async function try_unlock(
 	directory: string,
 	signal: AbortSignal,
 ): Promise<UnlockResult> {
-	const path = join(directory, "codegraph.lock");
+	return unlock_path(join(directory, "codegraph.lock"), signal, 0);
+}
+
+async function unlock_path(
+	path: string,
+	signal: AbortSignal,
+	depth: number,
+): Promise<UnlockResult> {
 	if (!(await lock_record(path)))
 		return { message: "No stale CodeGraph lock file found." };
-	// Use the same breaker as the CLI's stale-lock recovery. A writer cannot
-	// replace the stale lock while we inspect it under this breaker.
+	// Use the CLI's breaker protocol, including its bounded recovery of stale breakers.
 	const breaker = `${path}.break`;
 	const token = `${process.pid} ${randomUUID()}`;
-	signal.throwIfAborted();
-	try {
-		await writeFile(breaker, token, { flag: "wx" });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-		const record = await lock_record(breaker);
-		return {
-			holder: (record && pid_holder(record)) ?? { since: record?.since ?? 0 },
-		};
+	for (let attempt = 0; ; attempt++) {
+		signal.throwIfAborted();
+		try {
+			await writeFile(breaker, token, { flag: "wx" });
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const record = await lock_record(breaker);
+			const holder = record && (await live_holder(pid_holder(record)));
+			if (holder || depth >= 3 || attempt > 0) {
+				return { holder: holder ?? { since: record?.since ?? 0 } };
+			}
+			const reclaimed = await unlock_path(breaker, signal, depth + 1);
+			if ("holder" in reclaimed) return reclaimed;
+		}
 	}
 	try {
 		const record = await lock_record(path);
 		if (!record) return { message: "No stale CodeGraph lock file found." };
-		const holder = pid_holder(record);
-		if (
-			holder &&
-			(holder.pid === undefined ||
-				!(await pid_reused(holder.pid, holder.since)))
-		)
-			return { holder };
+		const holder = await live_holder(pid_holder(record));
+		if (holder) return { holder };
 		// A live predecessor may have released its lock before dying. A new
 		// writer can create a lock in that gap without consulting the breaker.
 		const current = await lock_record(path);

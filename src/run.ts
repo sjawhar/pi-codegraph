@@ -22,6 +22,7 @@ import {
 	observe_holder,
 	POLL_MS,
 	read_holder,
+	reused_lock_pid,
 	try_unlock,
 } from "./index_lock";
 import {
@@ -145,17 +146,9 @@ export const run_codegraph = (
 		const detach = (children?: readonly ProcessIdentity[]): void => {
 			const stopped = child;
 			if (children) known_children = [...children];
-			if (stopped?.pid !== undefined) {
-				const pid = stopped.pid;
-				void (async () => {
-					await signal_descendants(children ?? known_children, "SIGKILL");
-					if (stopped.exitCode === null && stopped.signalCode === null) {
-						if (children === undefined)
-							await signal_descendants(await descendants(pid), "SIGKILL");
-						stopped.kill("SIGKILL");
-					}
-				})();
-			}
+			if (stopped?.exitCode === null && stopped.signalCode === null)
+				stopped.kill("SIGKILL");
+			void signal_descendants(known_children, "SIGKILL");
 			stopped?.stdout?.destroy();
 			stopped?.stderr?.destroy();
 			stopped?.unref();
@@ -272,10 +265,10 @@ export const run_codegraph = (
 			output.on("error", () => {
 				output.destroy();
 			});
-			const quiet_sync =
-				action === "sync" &&
+			const quiet_write =
+				write_action &&
 				(target.args.includes("-q") || target.args.includes("--quiet"));
-			const cli_args = quiet_sync
+			const cli_args = quiet_write
 				? target.args.filter((arg) => arg !== "-q" && arg !== "--quiet")
 				: target.args;
 			const running = spawn("codegraph", cli_args, {
@@ -311,7 +304,12 @@ export const run_codegraph = (
 					flush_target = undefined;
 				}
 				if (stop_message) {
-					void close({ ...failed(stop_message), temp_file_path });
+					const message = stop_message;
+					void descendants_exited(known_children).then((exited) => {
+						// A silent worker can outlive the launcher and its pipes.
+						// Keep hard escalation armed until that worker has gone.
+						if (exited) void close({ ...failed(message), temp_file_path });
+					});
 				} else if (launch_error) {
 					void close(failed(launch_error));
 				} else if (
@@ -323,15 +321,16 @@ export const run_codegraph = (
 						const holder = directory
 							? await read_holder(directory, true)
 							: undefined;
-						return holder
-							? describe_holder(holder)
-							: busy_message(undefined, undefined, pid);
+						if (holder) return describe_holder(holder);
+						if (directory && (await reused_lock_pid(directory)) !== undefined)
+							return "CodeGraph found a stale index lock. Run its unlock action, then retry.";
+						return busy_message(undefined, undefined, pid);
 					};
 					void Promise.race([
 						describe(),
 						wait(POLL_MS, busy_message(undefined, undefined, pid)),
 					]).then((message) => close({ ...failed(message), temp_file_path }));
-				} else if (quiet_sync && code === 0) {
+				} else if (quiet_write && code === 0) {
 					void close({
 						stdout_head: "",
 						stderr: "",

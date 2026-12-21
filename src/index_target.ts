@@ -116,8 +116,8 @@ async function default_directory(root: string) {
 		// CodeGraph accepts one directory segment, including on Windows.
 		return configured === "." ||
 			configured.includes("..") ||
-			/[/\\:]/.test(configured) ||
-			configured.includes("\0")
+			/[/\\]/.test(configured) ||
+			isAbsolute(configured)
 			? DEFAULT_DIR
 			: configured;
 	}

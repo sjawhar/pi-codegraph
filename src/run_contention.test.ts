@@ -220,6 +220,7 @@ describe.skipIf(process.platform !== "linux")(
 
 		test.each([
 			"init",
+			"index",
 			"sync",
 		])("given a native %s lock refusal after spawn: should report the racing holder", async (action) => {
 			const dir = fake_cli(`const fs = require('node:fs');
@@ -232,7 +233,7 @@ process.exitCode = action === 'init' ? 0 : 1;`);
 			mkdirSync(join(dir, ".codegraph"));
 			fixture_db(join(dir, ".codegraph", "codegraph.db"));
 			const result = await run_codegraph(
-				action === "sync" ? [action, dir, "-q"] : [action, dir],
+				action === "init" ? [action, dir] : [action, dir, "-q"],
 				dir,
 			);
 			expect(result.exit_code).not.toBe(0);
@@ -257,6 +258,75 @@ process.exitCode = action === 'init' ? 0 : 1;`);
 			expect(existsSync(join(dir, "raw-unlock-started"))).toBe(false);
 		});
 
+		test("given a stale lock whose PID was reused: should let a reader finish", async () => {
+			const dir = fake_cli(CLI);
+			const index = join(dir, ".codegraph");
+			mkdirSync(index);
+			fixture_db(join(index, "codegraph.db"));
+			const lock = join(index, "codegraph.lock");
+			writeFileSync(lock, String(process.pid));
+			utimesSync(lock, 1, 1);
+			const result = await run_codegraph(["query", "idle"], dir);
+			expect(result.stdout_head.trim()).toBe("eventual query result");
+		}, 8000);
+
+		test("given a dead unlock breaker in a custom directory: should clear the stale index lock", async () => {
+			const dir = fake_cli(CLI);
+			vi.stubEnv("CODEGRAPH_DIR", "cache:graph");
+			for (const name of [".codegraph", "cache:graph"]) {
+				const index = join(dir, name);
+				mkdirSync(index);
+				fixture_db(join(index, "codegraph.db"));
+				const lock = join(index, "codegraph.lock");
+				writeFileSync(lock, String(process.pid));
+				utimesSync(lock, 1, 1);
+			}
+			const custom = join(dir, "cache:graph", "codegraph.lock");
+			writeFileSync(`${custom}.break`, "2147483647 stopped");
+			const result = await run_codegraph(["unlock"], dir);
+			expect(result.stdout_head).toMatch(/removed stale lock/i);
+			expect(existsSync(custom)).toBe(false);
+			expect(existsSync(`${custom}.break`)).toBe(false);
+			expect(existsSync(join(dir, ".codegraph", "codegraph.lock"))).toBe(true);
+		});
+
+		test("given a silent descendant that ignores termination: should escalate even after the launcher exits", async () => {
+			const dir = fake_cli(`const {spawn} = require('node:child_process');
+spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{}); require('node:fs').writeFileSync('silent.pid',String(process.pid)); setTimeout(()=>{},6500)"],{stdio:'ignore'});
+setTimeout(()=>{},6500);`);
+			const ready = join(dir, "silent.pid");
+			const controller = new AbortController();
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const pending = run_codegraph(
+				["query", "silent"],
+				dir,
+				controller.signal,
+			);
+			try {
+				const until = performance.now() + 3000;
+				while (!existsSync(ready) && performance.now() < until) await wait(10);
+				expect(existsSync(ready)).toBe(true);
+				controller.abort();
+				const settled = pending.then(() => true);
+				expect(await Promise.race([settled, wait(500, false)])).toBe(false);
+				await vi.advanceTimersByTimeAsync(15_000);
+				expect((await pending).stdout_head).toMatch(/cancelled/i);
+				const id = Number(readFileSync(ready, "utf8"));
+				vi.useRealTimers();
+				await vi.waitFor(() => {
+					const path = `/proc/${id}/stat`;
+					if (existsSync(path))
+						expect(readFileSync(path, "utf8")).toMatch(/\) Z /);
+				});
+			} finally {
+				vi.useRealTimers();
+				if (existsSync(ready)) {
+					try {
+						process.kill(Number(readFileSync(ready, "utf8")), "SIGKILL");
+					} catch {}
+				}
+			}
+		}, 8000);
 		test("given two unlocks and a live library writer: should preserve the lock", async () => {
 			const dir = fake_cli(CLI);
 			mkdirSync(join(dir, ".codegraph"));
