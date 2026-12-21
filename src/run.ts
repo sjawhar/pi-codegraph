@@ -6,24 +6,37 @@
  * No shell interpolation. No 2 MiB cap.
  */
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as wait } from "node:timers/promises";
 import {
 	busy_message,
+	describe_holder,
 	type HolderObservation,
 	LOCK_WAIT_MS,
 	NATIVE_LOCK_REFUSAL,
 	observe_holder,
 	POLL_MS,
 	read_holder,
-	reader_progress,
-	resolve_holder_command,
+	try_unlock,
 } from "./index_lock";
-import { prepare_index_target } from "./index_target";
+import {
+	type IndexAlias,
+	prepare_index_target,
+	refuse_ancestor_index,
+	remove_index_alias,
+} from "./index_target";
+import {
+	descendants,
+	descendants_exited,
+	type ProcessIdentity,
+	reader_progress,
+	signal_descendants,
+} from "./process_tree";
 import {
 	type FlushTarget,
 	find_flush_target,
@@ -36,23 +49,6 @@ export type RunnerResult = {
 	stderr: string;
 	exit_code: number;
 	temp_file_path: string;
-};
-
-/** Minimal type shape for spawn() result so `as unknown as` avoids @types/node version-specific narrowing. */
-type ChildProcessHandle = {
-	pid?: number;
-	stdout: OutputStream | null;
-	stderr: OutputStream | null;
-	exitCode: number | null;
-	signalCode: NodeJS.Signals | null;
-	kill: (signal?: NodeJS.Signals | number) => boolean;
-	on: ((event: "error", cb: (err: NodeJS.ErrnoException) => void) => void) &
-		((event: "close", cb: (code: number | null) => void) => void);
-};
-
-type OutputStream = {
-	on: (event: "data", cb: (chunk: Buffer) => void) => void;
-	destroy: () => void;
 };
 
 const READ_DEADLINE_MS = 10 * 60_000;
@@ -93,14 +89,16 @@ export const run_codegraph = (
 			action === "init" || action === "index" || action === "sync";
 		const working_dir = cwd ?? process.cwd();
 		const background = new AbortController();
-		let child: ChildProcessHandle | undefined;
+		let child: ChildProcess | undefined;
 		let file_stream: WriteStream | undefined;
+		let alias: IndexAlias | undefined;
 		let stdout_head = "";
 		let stderr = "";
 		let activity = 0;
 		let stop_message: string | undefined;
 		let force_stop: NodeJS.Timeout | undefined;
 		let flush_target: FlushTarget | undefined;
+		let known_children: ProcessIdentity[] = [];
 		let settled = false;
 
 		const finish = (result: RunnerResult): void => {
@@ -110,6 +108,14 @@ export const run_codegraph = (
 			clearTimeout(deadline);
 			clearTimeout(force_stop);
 			signal?.removeEventListener("abort", on_abort);
+			if (alias) {
+				if (!child?.pid) {
+					void remove_index_alias(alias).catch(() => undefined);
+					alias = undefined;
+				} else {
+					result.stdout_head += `\nCodeGraph may still use its temporary worktree path: ${alias.temporary}`;
+				}
+			}
 			resolve(result);
 		};
 		const failed = (message: string): RunnerResult => ({
@@ -118,8 +124,16 @@ export const run_codegraph = (
 			exit_code: -1,
 			temp_file_path: "",
 		});
-		const close = (result: RunnerResult) => {
+		const close = async (result: RunnerResult) => {
 			background.abort();
+			if (alias && (await descendants_exited(known_children))) {
+				try {
+					await remove_index_alias(alias);
+					alias = undefined;
+				} catch {
+					// finish reports the retained path.
+				}
+			}
 			if (!file_stream || file_stream.destroyed) {
 				finish({ ...result, temp_file_path: "" });
 			} else {
@@ -128,11 +142,23 @@ export const run_codegraph = (
 				);
 			}
 		};
-		const detach = (): void => {
-			if (child?.exitCode === null && child.signalCode === null)
-				child.kill("SIGKILL");
-			child?.stdout?.destroy();
-			child?.stderr?.destroy();
+		const detach = (children?: readonly ProcessIdentity[]): void => {
+			const stopped = child;
+			if (children) known_children = [...children];
+			if (stopped?.pid !== undefined) {
+				const pid = stopped.pid;
+				void (async () => {
+					await signal_descendants(children ?? known_children, "SIGKILL");
+					if (stopped.exitCode === null && stopped.signalCode === null) {
+						if (children === undefined)
+							await signal_descendants(await descendants(pid), "SIGKILL");
+						stopped.kill("SIGKILL");
+					}
+				})();
+			}
+			stopped?.stdout?.destroy();
+			stopped?.stderr?.destroy();
+			stopped?.unref();
 			file_stream?.destroy();
 		};
 		const stop = (message: string): void => {
@@ -148,18 +174,24 @@ export const run_codegraph = (
 				finish(failed(message));
 			}, STOP_GRACE_MS);
 			const stopping = child;
-			if (stopping.exitCode === null && stopping.signalCode === null) {
-				if (write_action && stopping.pid !== undefined) {
-					void find_flush_target(stopping.pid).then((target) => {
-						if (
-							target &&
-							stopping.exitCode === null &&
-							stopping.signalCode === null
-						)
-							flush_target = target;
-						if (!settled) stopping.kill("SIGTERM");
-					});
-				} else stopping.kill("SIGTERM");
+			if (
+				stopping.exitCode === null &&
+				stopping.signalCode === null &&
+				stopping.pid !== undefined
+			) {
+				const pid = stopping.pid;
+				void (async () => {
+					known_children = await descendants(pid);
+					if (settled) {
+						await signal_descendants(known_children, "SIGKILL");
+						return;
+					}
+					if (write_action) flush_target = await find_flush_target(pid);
+					if (settled) return;
+					await signal_descendants(known_children, "SIGTERM");
+					if (stopping.exitCode === null && stopping.signalCode === null)
+						stopping.kill("SIGTERM");
+				})();
 			}
 		};
 		const deadline_ms = write_action ? INDEX_DEADLINE_MS : READ_DEADLINE_MS;
@@ -181,21 +213,42 @@ export const run_codegraph = (
 				working_dir,
 				background.signal,
 			);
+			alias = target.alias;
+			if (background.signal.aborted) {
+				if (alias) void remove_index_alias(alias).catch(() => undefined);
+				return;
+			}
 			const directory = target.directory;
+			if (action === "unlock" && !directory) {
+				finish(failed("CodeGraph index is not initialized in this project."));
+				return;
+			}
 			if (directory && (write_action || action === "unlock")) {
 				const until = performance.now() + LOCK_WAIT_MS;
 				let previous: HolderObservation | undefined;
 				while (!background.signal.aborted) {
-					const holder = await read_holder(directory);
+					const unlock =
+						action === "unlock"
+							? await try_unlock(directory, background.signal)
+							: undefined;
+					if (unlock && "message" in unlock) {
+						finish({
+							stdout_head: unlock.message,
+							stderr: "",
+							exit_code: 0,
+							temp_file_path: "",
+						});
+						return;
+					}
+					const holder = unlock?.holder ?? (await read_holder(directory));
 					if (!holder) break;
 					if (
-						previous?.holder.pid !== holder.pid ||
+						!previous ||
+						previous.holder.pid !== holder.pid ||
 						previous.holder.since !== holder.since
 					) {
 						previous = observe_holder(holder);
-						void resolve_holder_command(previous);
 					}
-					if (previous.unrelated) break;
 					if (performance.now() >= until) {
 						finish(failed(busy_message(holder, previous.action)));
 						return;
@@ -203,6 +256,12 @@ export const run_codegraph = (
 					await wait(POLL_MS, undefined, { signal: background.signal });
 				}
 			}
+			if (alias)
+				await refuse_ancestor_index(
+					alias.temporary,
+					alias.name,
+					background.signal,
+				);
 			if (background.signal.aborted) return;
 			const temp_file_path = join(
 				tmpdir(),
@@ -213,58 +272,79 @@ export const run_codegraph = (
 			output.on("error", () => {
 				output.destroy();
 			});
-			const running = spawn("codegraph", target.args, {
+			const quiet_sync =
+				action === "sync" &&
+				(target.args.includes("-q") || target.args.includes("--quiet"));
+			const cli_args = quiet_sync
+				? target.args.filter((arg) => arg !== "-q" && arg !== "--quiet")
+				: target.args;
+			const running = spawn("codegraph", cli_args, {
 				cwd: working_dir,
 				env: target.env,
 				stdio: ["ignore", "pipe", "pipe"],
-			}) as unknown as ChildProcessHandle;
+			});
 			child = running;
-			running.stdout?.on("data", (chunk: Buffer) => {
-				activity++;
-				stdout_head = append_bounded(
-					stdout_head,
-					chunk.toString("utf-8"),
-					MAX_HEAD_BYTES,
-				);
-				output.write(chunk);
-			});
-			running.stderr?.on("data", (chunk: Buffer) => {
-				activity++;
-				stderr += chunk.toString("utf-8");
-				output.write(chunk);
-			});
+			const stdout_text = output_text(alias);
+			const stderr_text = output_text(alias);
+			let launch_error: string | undefined;
+			const capture = (stream: "stdout" | "stderr", chunk?: Buffer) => {
+				if (chunk) activity++;
+				const text =
+					stream === "stdout" ? stdout_text(chunk) : stderr_text(chunk);
+				if (!text && !chunk) return;
+				if (stream === "stdout")
+					stdout_head = append_bounded(stdout_head, text, MAX_HEAD_BYTES);
+				else stderr += text;
+				if (!output.destroyed) output.write(alias || !chunk ? text : chunk);
+			};
+			running.stdout?.on("data", (chunk: Buffer) => capture("stdout", chunk));
+			running.stderr?.on("data", (chunk: Buffer) => capture("stderr", chunk));
 			running.on("error", (err: NodeJS.ErrnoException) => {
-				if (!stop_message)
-					close(failed(`CodeGraph CLI is unavailable on PATH: ${err.message}`));
+				launch_error = `CodeGraph CLI is unavailable on PATH: ${err.message}`;
 			});
 			running.on("close", (code: number | null) => {
+				capture("stdout");
+				capture("stderr");
 				background.abort();
 				if (flush_target !== undefined) {
 					void start_wal_flush(flush_target);
 					flush_target = undefined;
 				}
 				if (stop_message) {
-					close({ ...failed(stop_message), temp_file_path });
+					void close({ ...failed(stop_message), temp_file_path });
+				} else if (launch_error) {
+					void close(failed(launch_error));
 				} else if (
-					code !== 0 &&
+					write_action &&
 					NATIVE_LOCK_REFUSAL.test(`${stderr}\n${stdout_head}`)
 				) {
 					const pid = /\bPID (\d+)\b/i.exec(`${stderr}\n${stdout_head}`)?.[1];
-					const describe_holder = async () => {
+					const describe = async () => {
 						const holder = directory
 							? await read_holder(directory, true)
 							: undefined;
-						if (!holder) return busy_message(undefined, undefined, pid);
-						const observation = observe_holder(holder);
-						await resolve_holder_command(observation);
-						return busy_message(holder, observation.action);
+						return holder
+							? describe_holder(holder)
+							: busy_message(undefined, undefined, pid);
 					};
 					void Promise.race([
-						describe_holder(),
+						describe(),
 						wait(POLL_MS, busy_message(undefined, undefined, pid)),
 					]).then((message) => close({ ...failed(message), temp_file_path }));
+				} else if (quiet_sync && code === 0) {
+					void close({
+						stdout_head: "",
+						stderr: "",
+						exit_code: 0,
+						temp_file_path: "",
+					});
 				} else {
-					close({ stdout_head, stderr, exit_code: code ?? -1, temp_file_path });
+					void close({
+						stdout_head,
+						stderr,
+						exit_code: code ?? -1,
+						temp_file_path,
+					});
 				}
 			});
 
@@ -274,30 +354,31 @@ export const run_codegraph = (
 			let idle_since = performance.now();
 			while (!background.signal.aborted) {
 				const holder = await read_holder(directory);
-				if (!holder) {
+				if (holder?.pid === undefined) {
 					previous = undefined;
 					last_progress = undefined;
 				} else {
 					if (
-						previous?.holder.pid !== holder.pid ||
+						!previous ||
+						previous.holder.pid !== holder.pid ||
 						previous.holder.since !== holder.since
 					) {
 						previous = observe_holder(holder);
-						void resolve_holder_command(previous);
 						last_progress = undefined;
 					}
-					const sample = previous.unrelated
-						? undefined
-						: await reader_progress(running.pid);
+					const sample = await reader_progress(running.pid);
+					if (sample) known_children = sample.children;
 					if (background.signal.aborted) return;
 					const now = performance.now();
 					const progress =
-						sample === undefined ? undefined : `${sample}:${activity}`;
+						sample === undefined ? undefined : `${sample.counters}:${activity}`;
 					if (progress === undefined || progress !== last_progress)
 						idle_since = now;
-					else if (now - idle_since >= LOCK_WAIT_MS) {
-						detach();
-						finish(failed(busy_message(holder, previous.action)));
+					else if (sample && now - idle_since >= LOCK_WAIT_MS) {
+						stop_message = busy_message(holder, previous.action);
+						const message = stop_message;
+						detach(sample.children);
+						force_stop = setTimeout(() => finish(failed(message)), POLL_MS);
 						return;
 					}
 					last_progress = progress;
@@ -309,6 +390,21 @@ export const run_codegraph = (
 			if (!background.signal.aborted) finish(failed(String(error)));
 		});
 	});
+
+// Keep just the suffix that could begin an alias split across two stream chunks.
+function output_text(alias: IndexAlias | undefined) {
+	const decoder = new StringDecoder("utf8");
+	let prefix = "";
+	return (chunk?: Buffer): string => {
+		if (!alias) return chunk?.toString("utf8") ?? "";
+		const text = prefix + (chunk ? decoder.write(chunk) : decoder.end());
+		let keep = chunk ? Math.min(text.length, alias.temporary.length - 1) : 0;
+		while (keep > 0 && !text.endsWith(alias.temporary.slice(0, keep))) keep--;
+		const boundary = text.length - keep;
+		prefix = text.slice(boundary);
+		return text.slice(0, boundary).replaceAll(alias.temporary, alias.root);
+	};
+}
 
 /**
  * Appends `chunk` to `accum` without exceeding `max_bytes`.

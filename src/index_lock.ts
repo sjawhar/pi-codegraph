@@ -1,11 +1,16 @@
-import { lstat, readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
+import { lstat, readFile, unlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { proc_stat } from "./process_tree";
 
 export const LOCK_WAIT_MS = 2000;
 export const POLL_MS = 150;
+const EMPTY_LOCK_GRACE_MS = 10_000;
+const PID_REUSE_TOLERANCE_MS = 5000;
 
 export type LockHolder = {
-	readonly pid: number;
+	readonly pid?: number;
 	readonly action?: string;
 	readonly since: number;
 };
@@ -16,7 +21,7 @@ function alive(pid: number): boolean {
 		process.kill(pid, 0);
 		return true;
 	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 }
 
@@ -24,8 +29,8 @@ function alive(pid: number): boolean {
 let command_probe:
 	| { pid: number; value: Promise<string | undefined> }
 	| undefined;
-function holder_command(pid: number) {
-	if (process.platform !== "linux") return undefined;
+function holder_command(pid: number | undefined) {
+	if (process.platform !== "linux" || pid === undefined) return undefined;
 	if (!command_probe) {
 		command_probe = {
 			pid,
@@ -39,41 +44,63 @@ function holder_command(pid: number) {
 	return command_probe.pid === pid ? command_probe.value : undefined;
 }
 
-function codegraph_action(command: string): string | undefined {
-	const args = command.split("\0");
-	const cli = args.findIndex((arg) =>
-		/^(?:codegraph|codegraph\.js|codegraph\.exe)$/.test(basename(arg)),
-	);
-	if (cli === -1) return undefined;
-	const action = args[cli + 1];
-	return action && /^[a-z][a-z-]*$/.test(action) ? action : "unknown";
+type LockRecord = {
+	readonly since: number;
+	readonly content?: string;
+	readonly identity?: string;
+};
+
+async function lock_record(path: string): Promise<LockRecord | undefined> {
+	let info: Stats;
+	try {
+		info = await lstat(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		return { since: 0 };
+	}
+	if (!info.isFile() || info.size > 4096) return { since: info.mtimeMs };
+	try {
+		return {
+			since: info.mtimeMs,
+			identity: `${info.dev}:${info.ino}`,
+			content: (await readFile(path, "utf8")).trim(),
+		};
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		return { since: info.mtimeMs };
+	}
 }
 
-async function lock_record(path: string): Promise<LockHolder | undefined> {
+function pid_holder(record: LockRecord): LockHolder | undefined {
+	if (
+		record.content === undefined ||
+		(record.content === "" && Date.now() - record.since < EMPTY_LOCK_GRACE_MS)
+	)
+		return { since: record.since };
+	const pid = Number.parseInt(record.content, 10);
+	return alive(pid) ? { pid, since: record.since } : undefined;
+}
+
+async function marker_holder(path: string) {
+	const lock = await lock_record(path);
+	if (!lock?.content) return undefined;
 	try {
-		const info = await lstat(path);
-		if (!info.isFile() || info.size > 4096) return undefined;
-		const content = (await readFile(path, "utf8")).trim();
-		if (path.endsWith(".lock")) {
-			const pid = /^\d+$/.test(content) ? Number(content) : 0;
-			return alive(pid) ? { pid, since: info.mtimeMs } : undefined;
-		}
-		const record = JSON.parse(content) as {
+		const marker = JSON.parse(lock.content) as {
 			pid?: unknown;
-			mode?: unknown;
 			startedAt?: unknown;
+			mode?: unknown;
 		};
-		if (typeof record.pid !== "number" || !alive(record.pid)) return undefined;
+		if (typeof marker.pid !== "number" || !alive(marker.pid)) return undefined;
 		return {
-			pid: record.pid,
+			pid: marker.pid,
 			since:
-				typeof record.startedAt === "number" && record.startedAt > 0
-					? record.startedAt
-					: info.mtimeMs,
+				typeof marker.startedAt === "number" && marker.startedAt > 0
+					? marker.startedAt
+					: lock.since,
 			action:
-				record.mode === "rebuild"
+				marker.mode === "rebuild"
 					? "index"
-					: record.mode === "daemon"
+					: marker.mode === "daemon"
 						? "serve"
 						: undefined,
 		};
@@ -82,40 +109,55 @@ async function lock_record(path: string): Promise<LockHolder | undefined> {
 	}
 }
 
-export async function read_holder(directory: string, writer = false) {
+export async function read_holder(
+	directory: string,
+	writer = false,
+): Promise<LockHolder | undefined> {
+	const record = await lock_record(join(directory, "codegraph.lock"));
+	const file = record && pid_holder(record);
+	const rebuild = await marker_holder(join(directory, "rebuild.pid"));
+	if (file && rebuild && file.pid === rebuild.pid)
+		return { ...file, action: rebuild.action };
 	return (
-		(await lock_record(join(directory, "codegraph.lock"))) ??
-		(await lock_record(join(directory, "rebuild.pid"))) ??
-		(writer ? await lock_record(join(directory, "writer.pid")) : undefined)
+		file ??
+		rebuild ??
+		(writer ? await marker_holder(join(directory, "writer.pid")) : undefined)
 	);
-}
-
-export function observe_holder(holder: LockHolder) {
-	const probe = holder_command(holder.pid);
-	return { holder, command: probe, action: holder.action, unrelated: false };
-}
-
-export async function resolve_holder_command(observation: HolderObservation) {
-	const command = await observation.command;
-	if (!command) return;
-	const action = codegraph_action(command);
-	if (action) observation.action = action;
-	else observation.unrelated = true;
 }
 
 export type HolderObservation = {
 	readonly holder: LockHolder;
-	readonly command: Promise<string | undefined> | undefined;
-	action: string | undefined;
-	unrelated: boolean;
+	action?: string;
 };
+
+export function observe_holder(holder: LockHolder): HolderObservation {
+	const observation: HolderObservation = { holder, action: holder.action };
+	if (!holder.action) {
+		void holder_command(holder.pid)?.then((command) => {
+			const args = command?.split("\0");
+			const cli =
+				args?.findIndex((arg) =>
+					/^codegraph(?:\.js|\.exe)?$/.test(basename(arg)),
+				) ?? -1;
+			const action = cli >= 0 ? args?.[cli + 1] : undefined;
+			if (action && /^[a-z][a-z-]*$/.test(action)) observation.action = action;
+		});
+	}
+	return observation;
+}
+
+export async function describe_holder(holder: LockHolder): Promise<string> {
+	const observation = observe_holder(holder);
+	if (!observation.action) await holder_command(holder.pid);
+	return busy_message(holder, observation.action);
+}
 
 export function busy_message(
 	holder?: LockHolder,
 	action = holder?.action,
 	fallback_pid?: string,
 ) {
-	const age = holder
+	const age = holder?.since
 		? `${(Math.max(0, Date.now() - holder.since) / 1000).toFixed(1)}s`
 		: "unknown";
 	return `CodeGraph index busy: PID ${holder?.pid ?? fallback_pid ?? "unknown"}, action ${action ?? "unknown"}, age ${age}.`;
@@ -124,29 +166,77 @@ export function busy_message(
 export const NATIVE_LOCK_REFUSAL =
 	/CodeGraph database is locked by another process|Could not acquire file lock|Sync could not acquire the file lock|(?:Another|An) index rebuild is (?:already )?in progress|CodeGraph writer lock held by/i;
 
-async function process_progress(pid: number): Promise<string> {
-	const proc = `/proc/${pid}`;
-	const stat = await readFile(join(proc, "stat"), "utf8");
-	// comm can contain spaces and parentheses. Fields 14 and 15 follow its last ')'.
-	const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-	const io = await readFile(join(proc, "io"), "utf8");
-	const children = (
-		await readFile(join(proc, "task", String(pid), "children"), "utf8")
-	).trim();
-	let progress = `${pid}:${fields[11]}:${fields[12]}:${/^rchar: (\d+)$/m.exec(io)?.[1]}`;
-	for (const child of children.split(" ")) {
-		if (/^[1-9]\d*$/.test(child))
-			progress += `/${await process_progress(Number(child))}`;
+async function pid_reused(pid: number, mtime: number) {
+	// Linux exports starttime in 100 user ticks per second on these architectures.
+	if (
+		process.platform !== "linux" ||
+		!["x64", "arm64", "ia32", "arm"].includes(process.arch)
+	)
+		return false;
+	try {
+		const fields = await proc_stat(pid);
+		const boot = /^btime (\d+)$/m.exec(
+			await readFile("/proc/stat", "utf8"),
+		)?.[1];
+		return (
+			Number(boot) * 1000 + Number(fields[19]) * 10 >
+			mtime + PID_REUSE_TOLERANCE_MS
+		);
+	} catch {
+		return false;
 	}
-	return progress;
 }
 
-export async function reader_progress(pid: number | undefined) {
-	if (process.platform !== "linux" || pid === undefined) return undefined;
+type UnlockResult =
+	| { readonly message: string }
+	| { readonly holder: LockHolder };
+
+export async function try_unlock(
+	directory: string,
+	signal: AbortSignal,
+): Promise<UnlockResult> {
+	const path = join(directory, "codegraph.lock");
+	if (!(await lock_record(path)))
+		return { message: "No stale CodeGraph lock file found." };
+	// Use the same breaker as the CLI's stale-lock recovery. A writer cannot
+	// replace the stale lock while we inspect it under this breaker.
+	const breaker = `${path}.break`;
+	const token = `${process.pid} ${randomUUID()}`;
+	signal.throwIfAborted();
 	try {
-		return await process_progress(pid);
-	} catch {
-		// An exited child or an unavailable measurement cannot prove a stall.
-		return undefined;
+		await writeFile(breaker, token, { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		const record = await lock_record(breaker);
+		return {
+			holder: (record && pid_holder(record)) ?? { since: record?.since ?? 0 },
+		};
+	}
+	try {
+		const record = await lock_record(path);
+		if (!record) return { message: "No stale CodeGraph lock file found." };
+		const holder = pid_holder(record);
+		if (
+			holder &&
+			(holder.pid === undefined ||
+				!(await pid_reused(holder.pid, holder.since)))
+		)
+			return { holder };
+		// A live predecessor may have released its lock before dying. A new
+		// writer can create a lock in that gap without consulting the breaker.
+		const current = await lock_record(path);
+		if (!current) return { message: "No stale CodeGraph lock file found." };
+		if (
+			current.identity !== record.identity ||
+			current.since !== record.since ||
+			current.content !== record.content
+		) {
+			return { holder: pid_holder(current) ?? { since: current.since } };
+		}
+		signal.throwIfAborted();
+		await unlink(path);
+		return { message: "Removed stale lock file from the CodeGraph index." };
+	} finally {
+		if ((await lock_record(breaker))?.content === token) await unlink(breaker);
 	}
 }
