@@ -141,7 +141,12 @@ const execute_wired = async (
 			details: {},
 		};
 	}
-	const args = descriptor.build_args!(params);
+	const { project_path } = params;
+	const args = descriptor.build_args!(
+		typeof project_path === "string" && project_path
+			? { ...params, project_path: resolve(project_path) }
+			: params,
+	);
 	const runner_result = await run_codegraph(args, undefined, signal);
 	return format_output(runner_result, { action }) as AgentToolResult<
 		Record<string, unknown>
