@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -40,9 +41,9 @@ db.exec("COMMIT");
 process.kill(process.pid, "SIGKILL");
 `;
 
-const make_workspace = () => {
+const make_workspace = (name = "codegraph.db") => {
 	const dir = mkdtempSync(join(tmpdir(), "codegraph-wal-"));
-	const db = join(dir, ".codegraph", "codegraph.db");
+	const db = join(dir, ".codegraph", name);
 	mkdirSync(join(dir, ".codegraph"));
 	spawnSync(process.execPath, ["-e", KILLED_WRITER, db], { stdio: "ignore" });
 	const st = statSync(db, { bigint: true });
@@ -111,6 +112,7 @@ const start_holder = async (
 	dir: string,
 	db: string,
 	action: string,
+	options: { readonly_db?: string; via_launcher?: boolean } = {},
 ): Promise<ChildProcess> => {
 	const script = join(dir, "codegraph");
 	const ready = join(dir, "holder-ready");
@@ -121,13 +123,27 @@ const start_holder = async (
 		`#!${process.execPath}
 const { DatabaseSync } = require("node:sqlite");
 const connections = [new DatabaseSync(process.argv[3]), new DatabaseSync(process.argv[3])];
+if (process.argv[5]) connections.push(new DatabaseSync(process.argv[5], { readOnly: true }));
 for (const db of connections) db.prepare("SELECT 1").get();
 require("node:fs").writeFileSync(process.argv[4], "");
 setInterval(() => {}, 60_000);
 `,
 		{ mode: 0o700 },
 	);
-	const child = spawn(script, [action, db, ready], { stdio: "ignore" });
+	const argv = [action, db, ready];
+	if (options.readonly_db) argv.push(options.readonly_db);
+	const launch = `const { spawn } = require("node:child_process");
+const [command, ...args] = process.argv.slice(1);
+const child = spawn(command, args, { stdio: "ignore" });
+process.on("SIGTERM", () => child.kill("SIGTERM"));
+`;
+	const child = options.via_launcher
+		? spawn(
+				process.execPath,
+				["-e", launch, process.execPath, "-e", launch, script, ...argv],
+				{ stdio: "ignore" },
+			)
+		: spawn(script, argv, { stdio: "ignore" });
 	// The holder writes the file once it has the database open; this waits for that signal.
 	const ready_by = Date.now() + 5000;
 	while (!existsSync(ready) && Date.now() < ready_by) {
@@ -276,8 +292,11 @@ process.kill(process.pid, "SIGKILL");
 });
 
 describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
-	test("given a process with CodeGraph's database open: should name the database, its identity and the process's runtime", async () => {
-		const ws = make_workspace();
+	test.each([
+		"codegraph.db",
+		`overlay-${"a".repeat(64)}.db`,
+	])("given a process with %s open: should name the database, its identity and the process's runtime", async (name) => {
+		const ws = make_workspace(name);
 		const holder = await start_holder(ws.dir, ws.db, "sync");
 		try {
 			expect(await find_flush_target(holder.pid ?? -1)).toEqual({
@@ -286,6 +305,42 @@ describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
 			});
 		} finally {
 			holder.kill("SIGKILL");
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("given a write with an immutable base attached: should target only the overlay log", async () => {
+		const overlay = make_workspace(`overlay-${"b".repeat(64)}.db`);
+		const base = make_workspace();
+		const holder = await start_holder(overlay.dir, overlay.db, "sync", {
+			readonly_db: base.db,
+		});
+		try {
+			const target = await find_flush_target(holder.pid ?? -1);
+			expect(target?.databases.map(({ path }) => path)).toEqual([overlay.db]);
+		} finally {
+			holder.kill("SIGKILL");
+			rmSync(overlay.dir, { recursive: true, force: true });
+			rmSync(base.dir, { recursive: true, force: true });
+		}
+	});
+
+	test("given a launcher whose grandchild writes an overlay: should find the writable overlay", async () => {
+		const ws = make_workspace(`overlay-${"c".repeat(64)}.db`);
+		const launcher = await start_holder(ws.dir, ws.db, "sync", {
+			via_launcher: true,
+		});
+		try {
+			expect(await find_flush_target(launcher.pid ?? -1)).toEqual({
+				runtime: realpathSync(process.execPath),
+				databases: [{ path: ws.db, dev: ws.dev, ino: ws.ino }],
+			});
+		} finally {
+			if (launcher.exitCode === null && launcher.signalCode === null) {
+				const exited = once(launcher, "exit");
+				launcher.kill();
+				await exited;
+			}
 			rmSync(ws.dir, { recursive: true, force: true });
 		}
 	});

@@ -67,13 +67,15 @@ The package declares extension entrypoints for both Pi and Oh My Pi.
 # Once per machine
 npm install -g @colbymchenry/codegraph
 
-# In each project you want to inspect
+# In a project that uses a per-checkout index
 cd /path/to/project
 codegraph init
 ```
 
 > [!NOTE]
-> `codegraph init` creates the local CodeGraph state and builds the initial index. Use `codegraph status` to confirm that an existing index is healthy, `codegraph sync` after edits, and `codegraph index` when a full rebuild is required.
+> In per-checkout mode, `codegraph init` builds the initial index. Use `codegraph status` to check it, `codegraph sync` after edits, and `codegraph index` for a full rebuild.
+
+If your environment supplies a compatible CodeGraph CLI, `codegraph-bases`, and `CODEGRAPH_SHARED_CONFIG`, give `project_path` the checkout root. For a repository in the shared list, the tool prepares a base and builds the checkout's overlay when needed. The overlay stores differences from the base. The tool replaces an unavailable base when it can. If it returns `base-missing`, `disk-low`, or `base-withdrawn`, follow the guidance in the result.
 
 ### Verify the setup
 
@@ -119,10 +121,10 @@ codegraph explore "How is authentication established and propagated?" --max-file
 - Use `help` for the full generated reference, including required and optional fields for every action.
 - CLI actions have a 10-minute deadline. `init`, `index` and `sync` have 30 minutes. At the deadline, the extension requests termination. It kills the CLI if it has not stopped after 15 seconds, then reports a timeout.
 - On Unix, the extension starts the official npm package’s bundled executable directly, so a stopped command cannot leave its npm launcher’s child running. If the bundle is missing, run `codegraph --version` once in a terminal to finish installation. Other launchers can still create children; on Linux, the extension also signals children it finds.
-- A linked Git worktree uses the nearest initialized index inside that worktree, never the main checkout's index. The extension reuses existing local indexes in place and refuses indexes that point to shared data. For a worktree with no index, run `init` with that worktree as `project_path`. Git ignores the new index.
+- A linked Git worktree uses the nearest initialized index inside that worktree. The extension reuses local indexes in place and refuses indexes with non-local files. Use the worktree root as `project_path`. In per-checkout mode, run `init` if the worktree has no index. Git ignores the new index.
 - Reads can finish while a writer holds the index lock. On Linux, if a read makes no progress for two seconds while the same process holds the lock, the extension stops the read and reports `index busy`, with the holder's process ID, action if known, and lock age. A write gives an existing holder two seconds to finish before returning the same error.
 - `unlock` removes a stale index lock only. It does not stop the holder, remove a live lock, or clean up daemon files.
-- CodeGraph has no SIGTERM handler for `init`, `index` and `sync`, so a stopped write can leave a write-ahead log (`codegraph.db-wal`). On Linux, the extension checks for other CodeGraph writes visible in its process namespace and then checkpoints the log on CodeGraph's own runtime. It copies frames with `PASSIVE` first and limits the `TRUNCATE` lock wait to one second. A process outside that namespace may still be writing, and a busy checkpoint can leave the log in place. Outcomes are recorded in `$XDG_STATE_HOME/pi-codegraph/wal-flush.jsonl` (default `~/.local/state`).
+- A stopped `init`, `index` or `sync` can leave a write-ahead log (`codegraph.db-wal` or `overlay-*.db-wal`). On Linux, the extension checks for other CodeGraph writes visible in its process namespace and then checkpoints the log on CodeGraph's own runtime. It copies frames with `PASSIVE` first and limits the `TRUNCATE` lock wait to one second. A process outside that namespace may still be writing, and a busy checkpoint can leave the log in place. Outcomes are recorded in `$XDG_STATE_HOME/pi-codegraph/wal-flush.jsonl` (default `~/.local/state`).
 
 ## Actions
 
@@ -149,8 +151,8 @@ codegraph explore "How is authentication established and propagated?" --max-file
 
 | Action | Required fields | Use it to |
 |---|---|---|
-| `init` | `project_path` | Initialize a project and build its initial index. |
-| `index` | `project_path` | Perform a full re-index of a project. |
+| `init` | `project_path` | Build the initial per-checkout index or initialize an overlay. |
+| `index` | `project_path` | Rebuild the per-checkout index or the overlay. |
 | `sync` | — | Incrementally refresh the index after file changes. |
 | `unlock` | — | Clear a stale CodeGraph index lock. |
 | `help` | — | Show the generated decision tree, complete action reference, examples, and safe alternatives. |
@@ -195,8 +197,9 @@ These CodeGraph commands are intentionally unsupported through the agent tool: `
 | Symptom | Resolution |
 |---|---|
 | `CodeGraph CLI is unavailable on PATH` | Install it with `npm install -g @colbymchenry/codegraph`, then ensure the global npm bin directory is on `PATH`. |
-| The index is missing or unexpectedly empty | Run `codegraph({ action: "status" })`; initialize the target project with `codegraph({ action: "init", project_path: "." })`. |
-| Results may be stale after edits | Run `codegraph({ action: "sync" })`; use `index` for a full rebuild. |
+| A per-checkout index is missing | Run `codegraph({ action: "init", project_path: "<checkout root>" })`. |
+| `base-missing`, `disk-low`, or `base-withdrawn` | Follow the retry guidance in the result. Read the checkout's source if you need an answer before the index is ready. |
+| Results may be stale after edits | Run `codegraph({ action: "sync" })`. |
 | CodeGraph reports a stale lock | Run `codegraph({ action: "unlock", project_path: "." })` only after confirming the lock is stale. |
 | An action or field is unclear | Run `codegraph({ action: "help" })` for the generated action reference and decision tree. |
 

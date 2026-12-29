@@ -152,37 +152,66 @@ async function bundled_launcher(
 	);
 }
 
+export type CliCommand = {
+	readonly executable: string;
+	readonly args: readonly string[];
+	readonly env: NodeJS.ProcessEnv;
+	readonly resolved_path: string;
+};
+
 export async function cli_command(
 	args: readonly string[],
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
-) {
-	const fallback = { executable: "codegraph", args, env };
+	pin_executable = false,
+): Promise<CliCommand> {
+	const fallback = {
+		executable: "codegraph",
+		args,
+		env,
+		resolved_path: "codegraph",
+	};
 	if (process.platform === "win32") return fallback;
 	const command = await executable("codegraph", cwd, env, signal);
 	if (!command) return fallback;
 	const entry = await realpath(command);
+	const on_path = {
+		...fallback,
+		executable: pin_executable ? entry : command,
+		resolved_path: entry,
+	};
 	if (NPM_SHIM.test(entry)) {
 		// The platform launcher execs its bundled Node. The npm shim would
 		// retain an extra process while spawnSync waits for that launcher.
 		const launcher = await bundled_launcher(entry, cwd, env, signal);
-		return { executable: launcher, args, env };
+		const resolved_path = await realpath(launcher);
+		return {
+			executable: pin_executable ? resolved_path : launcher,
+			args,
+			env,
+			resolved_path,
+		};
 	}
-	if (!NPM_ENTRY.test(entry)) return { ...fallback, executable: command };
+	if (!NPM_ENTRY.test(entry)) return on_path;
 	const file = await open(entry, "r");
 	try {
 		const prefix = Buffer.alloc(SHEBANG.length + 1);
 		const { bytesRead } = await file.read(prefix);
 		if (prefix.subarray(0, bytesRead).toString("utf8") !== `${SHEBANG}\n`)
-			return fallback;
+			return on_path;
 	} finally {
 		await file.close();
 	}
 	const node = await executable("node", cwd, env, signal);
-	if (!node) return fallback;
+	if (!node) return on_path;
 	// The official npm entry would otherwise fork synchronously to add this flag.
 	// Supplying it directly preserves a single, signalable CLI process.
 	const flags = await node_flags(node, cwd, env, signal);
-	return { executable: node, args: [...flags, entry, ...args], env };
+	return {
+		executable: pin_executable ? await realpath(node) : node,
+		args: [...flags, entry, ...args],
+		env,
+		resolved_path: entry,
+	};
 }

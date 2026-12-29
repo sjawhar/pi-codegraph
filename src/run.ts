@@ -1,10 +1,4 @@
-/**
- * CodeGraph CLI runner — streaming spawn with temp-file capture.
- *
- * Task 5: replaces `execFileSync` (2 MiB cap) with `spawn` that captures
- * full stdout and stderr to a temp file while keeping a bounded in-memory head.
- * No shell interpolation. No 2 MiB cap.
- */
+/** CodeGraph CLI runner with streaming temp-file capture. */
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -13,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as wait } from "node:timers/promises";
-import { cli_command } from "./cli_command";
+import { type CliCommand, cli_command } from "./cli_command";
 import {
 	busy_message,
 	describe_holder,
@@ -39,6 +33,7 @@ import {
 	reader_progress,
 	signal_descendants,
 } from "./process_tree";
+import { run_with_shared_index } from "./shared_index";
 import {
 	type FlushTarget,
 	find_flush_target,
@@ -53,6 +48,19 @@ export type RunnerResult = {
 	temp_file_path: string;
 };
 
+export type RunOptions = {
+	readonly command?: CliCommand;
+	readonly checkout_root?: string;
+	readonly prepare?: boolean;
+};
+
+export type RunCli = (
+	args: readonly string[],
+	cwd: string,
+	signal?: AbortSignal,
+	options?: RunOptions,
+) => Promise<RunnerResult>;
+
 const READ_DEADLINE_MS = 10 * 60_000;
 const INDEX_DEADLINE_MS = 30 * 60_000;
 const STOP_GRACE_MS = 15_000;
@@ -66,30 +74,25 @@ const MAX_HEAD_BYTES = 150_000;
 /** Bytes of randomness for temp-file name uniqueness. */
 const RANDOM_BYTES_LENGTH = 4;
 
-/**
- * Runs the CodeGraph CLI via streaming `spawn` — no shell interpolation.
- *
- * Captures full stdout and stderr to a unique temp file under `os.tmpdir()` and
- * accumulates a bounded in-memory stdout head for the returned text.
- *
- * On spawn failure (binary missing), resolves with descriptive text and
- * an empty temp_file_path so callers never see a thrown error.
- *
- * @param args - CLI arguments (first element is the codegraph subcommand).
- * @param cwd - Working directory. Defaults to `process.cwd()`.
- * @param signal - Abort signal used to stop an in-flight CodeGraph process.
- * @returns Promise resolving to structured runner result.
- */
 export const run_codegraph = (
 	args: readonly string[],
-	cwd?: string,
+	cwd = process.cwd(),
 	signal?: AbortSignal,
-): Promise<RunnerResult> =>
+): Promise<RunnerResult> => {
+	const config = process.env.CODEGRAPH_SHARED_CONFIG;
+	if (config && args[0] !== "unlock" && !signal?.aborted) {
+		return run_with_shared_index(run_cli, args, cwd, config, signal);
+	}
+	return run_cli(args, cwd, signal);
+};
+
+/** Runs one command with bounded output capture and process-tree cancellation. */
+const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 	new Promise<RunnerResult>((resolve) => {
 		const action = args[0] ?? "unknown";
 		const write_action =
 			action === "init" || action === "index" || action === "sync";
-		const working_dir = cwd ?? process.cwd();
+		const program = options.prepare ? "codegraph-bases" : "CodeGraph CLI";
 		const background = new AbortController();
 		let child: ChildProcess | undefined;
 		let file_stream: WriteStream | undefined;
@@ -188,7 +191,8 @@ export const run_codegraph = (
 				})();
 			}
 		};
-		const deadline_ms = write_action ? INDEX_DEADLINE_MS : READ_DEADLINE_MS;
+		const deadline_ms =
+			write_action || options.prepare ? INDEX_DEADLINE_MS : READ_DEADLINE_MS;
 		const deadline = setTimeout(() => {
 			stop(
 				`CodeGraph ${action} timed out after ${deadline_ms / 60_000} minutes.`,
@@ -206,6 +210,7 @@ export const run_codegraph = (
 				args,
 				working_dir,
 				background.signal,
+				options.checkout_root,
 			);
 			alias = target.alias;
 			if (background.signal.aborted) {
@@ -257,12 +262,15 @@ export const run_codegraph = (
 			const cli_args = quiet_write
 				? target.args.filter((arg) => arg !== "-q" && arg !== "--quiet")
 				: target.args;
-			const cli = await cli_command(
-				cli_args,
-				working_dir,
-				target.env ?? process.env,
-				background.signal,
-			);
+			const env = target.env ?? options.command?.env ?? process.env;
+			const cli = options.prepare
+				? { executable: "codegraph-bases", args: cli_args }
+				: options.command
+					? {
+							executable: options.command.executable,
+							args: [...options.command.args, ...cli_args],
+						}
+					: await cli_command(cli_args, working_dir, env, background.signal);
 			if (alias)
 				await refuse_ancestor_index(
 					alias.temporary,
@@ -281,7 +289,7 @@ export const run_codegraph = (
 			});
 			const running = spawn(cli.executable, cli.args, {
 				cwd: working_dir,
-				env: cli.env,
+				env,
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 			child = running;
@@ -301,7 +309,7 @@ export const run_codegraph = (
 			running.stdout?.on("data", (chunk: Buffer) => capture("stdout", chunk));
 			running.stderr?.on("data", (chunk: Buffer) => capture("stderr", chunk));
 			running.on("error", (err: NodeJS.ErrnoException) => {
-				launch_error = `CodeGraph CLI is unavailable on PATH: ${err.message}`;
+				launch_error = `${program} is unavailable on PATH: ${err.message}`;
 			});
 			running.on("close", (code: number | null) => {
 				capture("stdout");

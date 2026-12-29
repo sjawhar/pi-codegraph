@@ -18,8 +18,9 @@ const CODEGRAPH_GUIDELINES = [
 	'Use `codegraph` with `action: "impact"` before changing a symbol when you need symbol-level blast radius.',
 	'Use `codegraph` with `action: "affected"` after source file changes to identify likely test files; pass changed file paths and optional depth/filter.',
 	'Use `codegraph` with `action: "init"` only when the project has no CodeGraph index; do not expose or use home/root `--force` initialization.',
-	'Use `codegraph` with `action: "index"` when a full index is needed, including re-indexing an explicit project path after `status` reports an older engine.',
+	'Use `codegraph` with `action: "index"` to rebuild an existing index, such as when `status` reports an older engine. Pass the exact checkout root.',
 	'Use `codegraph` with `action: "sync"` after file changes or when incremental refresh is enough.',
+	"For a shared checkout, use the exact checkout root in `project_path`. CodeGraph prepares its shared base and overlay when needed. If the tool reports `base-missing`, `disk-low`, or `base-withdrawn`, follow its guidance and retry when the condition clears.",
 	'Use `codegraph` with `action: "unlock"` only when CodeGraph reports a stale lock blocking indexing.',
 	'Use `codegraph` with `action: "help"` when unsure which action fits; help lists supported actions, unsupported boundaries, and examples.',
 	"Do not use `codegraph` for setup/admin work such as installing MCP config for other agents, toggling telemetry, checking upgrades, package upgrades, daemon management, or destructive removal.",
@@ -77,7 +78,7 @@ export default function register_codegraph_extension(pi: ExtensionAPI): void {
 				}),
 			),
 			project_path: Type.Optional(
-				Type.String({ description: "CodeGraph project path (maps to --path)" }),
+				Type.String({ description: "Exact CodeGraph checkout root" }),
 			),
 			limit: Type.Optional(Type.Number({ description: "Max results limit" })),
 			kind: Type.Optional(

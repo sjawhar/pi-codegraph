@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	lstat,
 	mkdtemp,
+	readdir,
 	readFile,
 	realpath,
 	rmdir,
@@ -20,7 +21,9 @@ import {
 } from "node:path";
 import { Worker } from "node:worker_threads";
 
-const DATABASE = "codegraph.db";
+export const INDEX_DATABASE = "codegraph.db";
+export const OVERLAY_DATABASE = /^overlay-[a-f0-9]{64}\.db$/;
+const OVERLAY_FILE = /^overlay-[a-f0-9]{64}\.db(?:-wal|-shm)?$/;
 const DEFAULT_DIR = ".codegraph";
 const POSITIONAL_PATHS = ["init", "index", "sync", "status", "unlock"];
 const QUERY_PATHS = [
@@ -130,7 +133,7 @@ async function default_directory(root: string) {
 			(await optional_stat(join(root, ".codegraph-wsl"), true))?.isDirectory()
 		)
 			return ".codegraph-wsl";
-		if (!(await optional_stat(join(root, DEFAULT_DIR, DATABASE), true)))
+		if (!(await optional_stat(join(root, DEFAULT_DIR, INDEX_DATABASE), true)))
 			return ".codegraph-wsl";
 	}
 	return DEFAULT_DIR;
@@ -186,16 +189,52 @@ function initialized_directory(
 	});
 }
 
+async function directory_entries(directory: string) {
+	try {
+		return await readdir(directory);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
+		throw error;
+	}
+}
+
 async function assert_local_data(directory: string, signal: AbortSignal) {
 	const data = await optional_stat(directory);
-	if (!data) return false;
+	if (!data) return [];
 	if (!data.isDirectory()) {
 		throw new Error(
 			`CodeGraph worktree index is not a local directory: ${directory}.`,
 		);
 	}
 	const name = basename(directory);
-	const db = await optional_stat(join(directory, DATABASE));
+	const files = [
+		INDEX_DATABASE,
+		`${INDEX_DATABASE}-wal`,
+		`${INDEX_DATABASE}-shm`,
+		"codegraph.lock",
+		"writer.pid",
+		"rebuild.pid",
+		...(await directory_entries(directory)).filter((file) =>
+			OVERLAY_FILE.test(file),
+		),
+	];
+	const databases = [];
+	for (const file of files) {
+		signal.throwIfAborted();
+		const entry = await optional_stat(join(directory, file));
+		if (!entry) continue;
+		const sqlite_file =
+			file.startsWith(INDEX_DATABASE) || OVERLAY_FILE.test(file);
+		if (!entry.isFile() || (sqlite_file && entry.nlink !== 1)) {
+			throw new Error(
+				`CodeGraph worktree index has a non-local file: ${join(directory, file)}.`,
+			);
+		}
+		if (file === INDEX_DATABASE || OVERLAY_DATABASE.test(file)) {
+			databases.push({ file, entry });
+		}
+	}
 	for (const parent of ancestors(dirname(dirname(directory)))) {
 		signal.throwIfAborted();
 		const ancestor = await optional_stat(join(parent, name), true);
@@ -204,35 +243,16 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 				`CodeGraph worktree index shares an ancestor directory: ${directory}.`,
 			);
 		}
-		if (!db) continue;
-		const other_db = await optional_stat(join(parent, name, DATABASE), true);
-		if (other_db?.dev === db.dev && other_db.ino === db.ino) {
-			throw new Error(
-				`CodeGraph worktree index shares an ancestor database: ${directory}.`,
-			);
+		for (const { file, entry } of databases) {
+			const other = await optional_stat(join(parent, name, file), true);
+			if (other?.dev === entry.dev && other.ino === entry.ino) {
+				throw new Error(
+					`CodeGraph worktree index shares an ancestor database: ${directory}.`,
+				);
+			}
 		}
 	}
-	for (const file of [
-		DATABASE,
-		`${DATABASE}-wal`,
-		`${DATABASE}-shm`,
-		"codegraph.lock",
-		"writer.pid",
-		"rebuild.pid",
-	]) {
-		signal.throwIfAborted();
-		const entry =
-			file === DATABASE ? db : await optional_stat(join(directory, file));
-		if (
-			entry &&
-			(!entry.isFile() || (file.startsWith(DATABASE) && entry.nlink !== 1))
-		) {
-			throw new Error(
-				`CodeGraph worktree index has a non-local file: ${join(directory, file)}.`,
-			);
-		}
-	}
-	return db?.isFile() ?? false;
+	return databases.map(({ file }) => file);
 }
 
 function relativize_file_args(args: string[], root: string) {
@@ -254,14 +274,10 @@ function relativize_file_args(args: string[], root: string) {
 	}
 }
 
-export async function prepare_index_target(
-	args: readonly string[],
-	cwd: string,
-	signal: AbortSignal,
-): Promise<IndexTarget> {
+export function index_request(args: readonly string[], cwd: string) {
 	const action = args[0] ?? "";
 	const positional = POSITIONAL_PATHS.includes(action);
-	if (!positional && !QUERY_PATHS.includes(action)) return { args };
+	if (!positional && !QUERY_PATHS.includes(action)) return undefined;
 	const flag = positional ? -1 : args.lastIndexOf("--path");
 	const path_slot = positional ? 1 : flag === -1 ? -1 : flag + 1;
 	const candidate = args[path_slot];
@@ -269,9 +285,62 @@ export async function prepare_index_target(
 		candidate && (!positional || !candidate.startsWith("-"))
 			? candidate
 			: undefined;
-	const start = resolve(cwd, explicit ?? ".");
+	return {
+		root: resolve(cwd, explicit ?? "."),
+		explicit,
+		positional,
+		path_slot,
+	};
+}
+
+export async function prepare_index_target(
+	args: readonly string[],
+	cwd: string,
+	signal: AbortSignal,
+	checkout_root?: string,
+): Promise<IndexTarget> {
+	const request = index_request(args, cwd);
+	if (!request) return { args };
+	const action = args[0];
+	const { explicit, positional, path_slot } = request;
+	const start = checkout_root ?? request.root;
 	const physical_start = await realpath(start).catch(() => start);
 	const worktree = await linked_root(physical_start, signal);
+	if (checkout_root) {
+		const directory = join(
+			physical_start,
+			await default_directory(physical_start),
+		);
+		if (worktree) {
+			await assert_local_data(directory, signal);
+			if (worktree !== physical_start) {
+				await assert_local_data(
+					join(worktree, await default_directory(worktree)),
+					signal,
+				);
+			}
+		}
+		const local = [...args];
+		if (explicit) local[path_slot] = start;
+		else if (positional) local.splice(1, 0, start);
+		else local.push("--path", start);
+		return { args: local, directory };
+	}
+	if (action === "unlock" && process.env.CODEGRAPH_SHARED_CONFIG) {
+		const directory = join(
+			physical_start,
+			await default_directory(physical_start),
+		);
+		const files = await directory_entries(directory);
+		if (
+			files.some((file) => OVERLAY_DATABASE.test(file)) &&
+			(await assert_local_data(directory, signal)).some((file) =>
+				OVERLAY_DATABASE.test(file),
+			)
+		) {
+			return { args, directory };
+		}
+	}
 	if (worktree) {
 		const fingerprint = createHash("sha256")
 			.update(worktree)
@@ -282,14 +351,20 @@ export async function prepare_index_target(
 		const candidates: string[] = [];
 		for (const root of ancestors(physical_start)) {
 			signal.throwIfAborted();
-			if (root === worktree && (await assert_local_data(reserved, signal)))
+			if (
+				root === worktree &&
+				(await assert_local_data(reserved, signal)).includes(INDEX_DATABASE)
+			)
 				candidates.push(reserved);
 			const configured = await default_directory(root);
 			for (const name of configured === DEFAULT_DIR
 				? [configured]
 				: [configured, DEFAULT_DIR]) {
 				const legacy = join(root, name);
-				if (legacy !== reserved && (await assert_local_data(legacy, signal)))
+				if (
+					legacy !== reserved &&
+					(await assert_local_data(legacy, signal)).includes(INDEX_DATABASE)
+				)
 					candidates.push(legacy);
 			}
 			if (root === worktree) break;
@@ -347,7 +422,7 @@ export async function prepare_index_target(
 		signal.throwIfAborted();
 		const directory = join(root, await default_directory(root));
 		if (exact) return { args, directory };
-		const db = await optional_stat(join(directory, DATABASE), true);
+		const db = await optional_stat(join(directory, INDEX_DATABASE), true);
 		if (db?.isFile() && db.size >= 100) directories.push(directory);
 	}
 	const directory =

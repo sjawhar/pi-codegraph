@@ -1,29 +1,17 @@
 /**
- * Flush the write-ahead log a stopped CodeGraph write leaves behind.
- *
- * CodeGraph installs no SIGTERM handler for `init`, `index` or `sync`, so a
- * write the runner stops at its deadline or on cancellation ends at the signal
- * and leaves `codegraph.db-wal` as it was. The next process to open the
- * database must read the whole log before its first query. On 2026-12-04 one
- * stopped `sync` left a 456 GB log, and every later call on that checkout
- * spent its own deadline reading it.
- *
- * So, before it signals a write, the runner reads which CodeGraph database the
- * process has open (through `/proc`, Linux only) and the runtime it runs on.
- * Once the process has exited it starts {@link WAL_FLUSH_SCRIPT} on that
- * runtime, detached, at idle IO priority. The script checks for other writes
- * visible in its process namespace, then copies frames with PASSIVE before a
- * TRUNCATE with a one-second busy timeout. A writer outside that namespace can
- * still be active. Each outcome is one JSON line in {@link wal_flush_log_path}.
+ * SQLite reads the remaining write-ahead log before serving its first query.
+ * A stopped write can leave a large log, so the runner records the open
+ * database before signaling the process and checkpoints it after the exit.
+ * The detached checkpoint runs at idle I/O priority and bounds its wait for
+ * other holders. Each outcome is one JSON line in {@link wal_flush_log_path}.
  */
 
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-
-/** CodeGraph's database file name (its `DATABASE_FILENAME`). */
-const DATABASE_FILENAME = "codegraph.db";
+import { INDEX_DATABASE, OVERLAY_DATABASE } from "./index_target";
+import { descendants, proc_stat } from "./process_tree";
 
 /** A log this size or smaller is left alone: about SQLite's own automatic checkpoint. */
 export const WAL_FLOOR_BYTES = 4 * 1024 * 1024;
@@ -172,9 +160,12 @@ const open_databases = async (pid: number): Promise<OpenDatabase[]> => {
 		try {
 			const path = await readlink(join(fd_dir, fd));
 			// A deleted file reads "<path> (deleted)", so it never matches.
-			if (basename(path) !== DATABASE_FILENAME) {
-				continue;
-			}
+			const file = basename(path);
+			if (file !== INDEX_DATABASE && !OVERLAY_DATABASE.test(file)) continue;
+			const fd_info = await readFile(`/proc/${pid}/fdinfo/${fd}`, "utf8");
+			const flags = /^flags:\s*([0-7]+)$/m.exec(fd_info)?.[1];
+			// A shared CLI also opens its immutable base. Only a writer leaves WAL frames.
+			if (!flags || (Number.parseInt(flags, 8) & 3) === 0) continue;
 			const st = await stat(join(fd_dir, fd), { bigint: true });
 			const dev = String(st.dev);
 			const ino = String(st.ino);
@@ -189,16 +180,19 @@ const open_databases = async (pid: number): Promise<OpenDatabase[]> => {
 	return found;
 };
 
-const child_pids = async (pid: number): Promise<number[]> => {
+async function flush_target(
+	pid: number,
+	databases: readonly OpenDatabase[],
+	start?: string,
+): Promise<FlushTarget | undefined> {
 	try {
-		return (await readFile(`/proc/${pid}/task/${pid}/children`, "utf8"))
-			.split(" ")
-			.filter((field) => field !== "")
-			.map(Number);
+		const runtime = await readlink(`/proc/${pid}/exe`);
+		if (start !== undefined && (await proc_stat(pid))[19] !== start) return;
+		return { runtime, databases };
 	} catch {
-		return [];
+		return undefined;
 	}
-};
+}
 
 /**
  * The CodeGraph database `pid` or one of its children has open, and the
@@ -209,16 +203,13 @@ export const find_flush_target = async (
 	pid: number,
 ): Promise<FlushTarget | undefined> => {
 	if (process.platform !== "linux") return undefined;
-	for (const candidate of [pid, ...(await child_pids(pid))]) {
-		const databases = await open_databases(candidate);
-		if (databases.length === 0) {
-			continue;
-		}
-		try {
-			return { runtime: await readlink(`/proc/${candidate}/exe`), databases };
-		} catch {
-			return undefined;
-		}
+	const own_databases = await open_databases(pid);
+	if (own_databases.length > 0) return flush_target(pid, own_databases);
+	for (const child of await descendants(pid)) {
+		const databases = await open_databases(child.pid);
+		if (databases.length === 0) continue;
+		const target = await flush_target(child.pid, databases, child.start);
+		if (target) return target;
 	}
 	return undefined;
 };

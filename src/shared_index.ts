@@ -1,0 +1,260 @@
+import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { promisify } from "node:util";
+import { cli_command } from "./cli_command";
+import { index_request } from "./index_target";
+import { strip_ansi } from "./output";
+import type { RunCli, RunnerResult } from "./run";
+
+const exec_file = promisify(execFile);
+const STATUS_TTL_MS = 60_000;
+const GENERATION = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const PREPARE_STATES = [
+	"not-initialized",
+	"base-missing",
+	"disk-low",
+	"base-withdrawn",
+];
+const WRITE_ACTIONS = ["init", "index", "sync"];
+const INIT_FLAGS = ["-f", "--force", "-v", "--verbose", "-q", "--quiet"];
+
+type Status = { mode: "stock" } | { mode: "shared"; state: string };
+type CachedStatus = { key: string; expires: number; status?: Status };
+type Refusal = "base-missing" | "disk-low" | "base-withdrawn";
+
+const readiness = new Map<string, CachedStatus>();
+
+function read_json(text: string) {
+	try {
+		const value: unknown = JSON.parse(text);
+		if (value && typeof value === "object") return value;
+	} catch {
+		// The caller reports which command broke the wire contract.
+	}
+	return undefined;
+}
+
+function response(text: string, exit_code: number, stderr = ""): RunnerResult {
+	return { stdout_head: text, stderr, exit_code, temp_file_path: "" };
+}
+
+function read_status(
+	result: RunnerResult,
+	root: string,
+	physical_root: string,
+): Status | RunnerResult {
+	if (result.exit_code !== 0) return result;
+	const data = read_json(result.stdout_head);
+	const invalid = response(
+		"CodeGraph status --json did not report index readiness.",
+		-1,
+		result.stderr,
+	);
+	if (
+		!data ||
+		!("initialized" in data) ||
+		typeof data.initialized !== "boolean"
+	)
+		return invalid;
+	if (!("mode" in data)) return { mode: "stock" };
+	if (
+		data.mode !== "shared" ||
+		!("state" in data) ||
+		typeof data.state !== "string" ||
+		!("projectPath" in data) ||
+		typeof data.projectPath !== "string"
+	)
+		return invalid;
+	if (resolve(data.projectPath) !== physical_root) {
+		return response(
+			`CodeGraph resolved ${root} to ${data.projectPath}. Retry with the exact checkout root in project_path.`,
+			-1,
+		);
+	}
+	return { mode: "shared", state: data.state };
+}
+
+function refusal_from(result: RunnerResult): Refusal | undefined {
+	const output = strip_ansi(`${result.stderr}\n${result.stdout_head}`);
+	const state = /\b(base-missing|disk-low|base-withdrawn):/.exec(output)?.[1];
+	if (
+		state === "base-missing" ||
+		state === "disk-low" ||
+		state === "base-withdrawn"
+	) {
+		return state;
+	}
+	return undefined;
+}
+
+function guidance(state: Refusal, withdrawn = false): RunnerResult {
+	if (state === "disk-low") {
+		return response(
+			"disk-low: free space on the CodeGraph base store volume, then retry the tool.",
+			0,
+		);
+	}
+	if (state === "base-withdrawn" || withdrawn) {
+		return response(
+			"base-withdrawn: CodeGraph could not use a replacement shared base. Retry when another base is available.",
+			0,
+		);
+	}
+	return response(
+		"base-missing: no usable shared base is available for this checkout and CodeGraph engine. Retry when a base is published.",
+		0,
+	);
+}
+
+export async function run_with_shared_index(
+	run: RunCli,
+	args: readonly string[],
+	cwd: string,
+	config: string,
+	signal?: AbortSignal,
+): Promise<RunnerResult> {
+	const request = index_request(args, cwd);
+	if (!request) return run(args, cwd, signal);
+	let root = request.root;
+	const action = args[0] ?? "";
+	try {
+		if (!request.explicit) {
+			// Stock calls keep their original arguments. Only the shared probe
+			// and shared commands need the current Git checkout rather than cwd.
+			try {
+				const { stdout } = await exec_file(
+					"git",
+					["rev-parse", "--show-toplevel"],
+					{ cwd, signal },
+				);
+				const checkout = stdout.trimEnd();
+				if (isAbsolute(checkout)) root = checkout;
+			} catch {
+				signal?.throwIfAborted();
+			}
+		}
+		const physical_root = await realpath(root).catch(() => root);
+		const command = await cli_command(
+			[],
+			cwd,
+			process.env,
+			signal ?? new AbortController().signal,
+			true,
+		);
+		const key = JSON.stringify([
+			command.resolved_path,
+			command.executable,
+			config,
+			command.env.CODEGRAPH_DIR,
+		]);
+		const exact = { command, checkout_root: root };
+
+		async function probe(): Promise<Status | RunnerResult> {
+			const cached = readiness.get(physical_root);
+			if (
+				cached?.key === key &&
+				cached.status &&
+				performance.now() < cached.expires
+			) {
+				return cached.status;
+			}
+			const current: CachedStatus = { key, expires: 0 };
+			readiness.set(physical_root, current);
+			const result = await run(["status", root, "--json"], cwd, signal, exact);
+			const status = read_status(result, root, physical_root);
+			if ("exit_code" in status) {
+				if (readiness.get(physical_root) === current)
+					readiness.delete(physical_root);
+				return status;
+			}
+			// Invalidated entries stay detached even if this probe finishes later.
+			current.status = status;
+			current.expires = performance.now() + STATUS_TTL_MS;
+			return status;
+		}
+
+		async function execute(
+			status: Status | RunnerResult,
+			retried = false,
+		): Promise<RunnerResult> {
+			if ("exit_code" in status) return status;
+			const shared = status.mode === "shared";
+			const write_action = WRITE_ACTIONS.includes(action);
+			const needs_base = shared && PREPARE_STATES.includes(status.state);
+			if (needs_base) {
+				readiness.delete(physical_root);
+				const prepared = await run(
+					[
+						"prepare",
+						"--checkout",
+						root,
+						"--store",
+						dirname(resolve(cwd, config)),
+					],
+					cwd,
+					signal,
+					{ prepare: true },
+				);
+				if (prepared.exit_code === 3)
+					return guidance("base-missing", status.state === "base-withdrawn");
+				if (prepared.exit_code === 4) return guidance("disk-low");
+				if (prepared.exit_code !== 0) {
+					return response(
+						`codegraph-bases prepare failed for ${root}.\n${prepared.stdout_head}`,
+						prepared.exit_code,
+						prepared.stderr,
+					);
+				}
+				const data = read_json(prepared.stdout_head);
+				if (
+					!data ||
+					!("generation" in data) ||
+					typeof data.generation !== "string" ||
+					!GENERATION.test(data.generation)
+				) {
+					return response(
+						"codegraph-bases prepare did not return a valid generation in its JSON output.",
+						-1,
+						prepared.stderr,
+					);
+				}
+				const flags = write_action
+					? args.slice(1).filter((arg) => INIT_FLAGS.includes(arg))
+					: [];
+				const initialized = await run(
+					["init", root, "--base", data.generation, ...flags],
+					cwd,
+					signal,
+					exact,
+				);
+				readiness.delete(physical_root);
+				if (initialized.exit_code !== 0) {
+					const state = refusal_from(initialized);
+					return state ? guidance(state) : initialized;
+				}
+				// Init reconciled the checkout, including a requested index or sync.
+				if (write_action) return initialized;
+			}
+
+			const result = await run(args, cwd, signal, shared ? exact : { command });
+			if (result.exit_code === 0 && action !== "status") return result;
+			const state = refusal_from(result);
+			const overlay_lost =
+				shared &&
+				result.exit_code !== 0 &&
+				/\bnot-initialized:/.test(result.stderr);
+			if (!state && !overlay_lost) return result;
+			readiness.delete(physical_root);
+			if (!retried && !needs_base) return execute(await probe(), true);
+			return state ? guidance(state) : result;
+		}
+
+		return await execute(await probe());
+	} catch (error) {
+		return response(
+			signal?.aborted ? "CodeGraph execution was cancelled." : String(error),
+			-1,
+		);
+	}
+}
