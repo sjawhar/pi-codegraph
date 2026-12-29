@@ -149,6 +149,9 @@ function initialized_directory(
 	signal.throwIfAborted();
 	if (directories.length === 0) return Promise.resolve(undefined);
 	return new Promise((accept, reject) => {
+		const cancelled = new Int32Array(
+			new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+		);
 		const worker = new Worker(
 			`
 			const { parentPort, workerData } = require("node:worker_threads");
@@ -156,11 +159,15 @@ function initialized_directory(
 			const { DatabaseSync } = require("node:sqlite");
 			const { join } = require("node:path");
 			${LEGACY_INDEX_LOCK_SCRIPT}
-			const selected = workerData.find((directory) => {
+			const { directories, cancelled } = workerData;
+			const is_cancelled = () => Atomics.load(cancelled, 0) !== 0;
+			const selected = directories.find((directory) => {
+				if (is_cancelled()) return false;
 				try {
 					const path = join(directory, ${JSON.stringify(INDEX_DATABASE)});
 					const filename = process.platform === "linux" ? realpathSync(path) : path;
 					return with_legacy_index_lock(filename, () => {
+						if (is_cancelled()) return false;
 						const db = new DatabaseSync(filename, { readOnly: true });
 						try {
 							return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get());
@@ -175,10 +182,12 @@ function initialized_directory(
 			});
 			parentPort.postMessage(selected);
 		`,
-			{ eval: true, workerData: directories },
+			{ eval: true, workerData: { directories, cancelled } },
 		);
 		const abort = () => {
-			void worker.terminate();
+			// Let the worker finish any lock or SQLite I/O and close its descriptors.
+			Atomics.store(cancelled, 0, 1);
+			worker.unref();
 			reject(signal.reason);
 		};
 		signal.addEventListener("abort", abort, { once: true });
