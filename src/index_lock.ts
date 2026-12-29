@@ -9,6 +9,36 @@ export const POLL_MS = 150;
 const EMPTY_LOCK_GRACE_MS = 10_000;
 const PID_REUSE_TOLERANCE_MS = 5000;
 
+/** Linux retirement lock used by the WAL and schema-probe workers. */
+export const LEGACY_INDEX_LOCK_SCRIPT = `
+const with_legacy_index_lock = (db, use, on_busy) => {
+	if (process.platform !== "linux") return use();
+	const fs = require("node:fs");
+	const { spawnSync } = require("node:child_process");
+	const lock_path = db + ".flock";
+	const { O_CREAT, O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+	// A substituted FIFO must not block before the file type check.
+	const fd = fs.openSync(lock_path, O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0o600);
+	try {
+		if (!fs.fstatSync(fd).isFile()) throw new Error("Unsafe index lock: " + lock_path);
+		// flock locks the inherited open file description. Our descriptor
+		// keeps the lock held until the SQLite connection closes.
+		const busy = 75;
+		const lock = spawnSync("flock", ["-sn", "-E", String(busy), "3"], {
+			stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8",
+		});
+		if (lock.error) throw lock.error;
+		if (lock.status === busy) return on_busy();
+		if (lock.status !== 0) {
+			throw new Error("Could not lock " + lock_path + ": " + (lock.stderr?.trim() || "flock failed"));
+		}
+		return use();
+	} finally {
+		fs.closeSync(fd);
+	}
+};
+`;
+
 export type LockHolder = {
 	readonly pid?: number;
 	readonly action?: string;

@@ -20,6 +20,7 @@ import {
 	resolve,
 } from "node:path";
 import { Worker } from "node:worker_threads";
+import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 
 export const INDEX_DATABASE = "codegraph.db";
 export const OVERLAY_DATABASE = /^overlay-[a-f0-9]{64}\.db$/;
@@ -153,16 +154,21 @@ function initialized_directory(
 			const { parentPort, workerData } = require("node:worker_threads");
 			const { DatabaseSync } = require("node:sqlite");
 			const { join } = require("node:path");
+			${LEGACY_INDEX_LOCK_SCRIPT}
 			const selected = workerData.find((directory) => {
-				let db;
+				const filename = join(directory, ${JSON.stringify(INDEX_DATABASE)});
 				try {
-					db = new DatabaseSync(join(directory, "codegraph.db"), { readOnly: true });
-					return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get());
+					return with_legacy_index_lock(filename, () => {
+						const db = new DatabaseSync(filename, { readOnly: true });
+						try {
+							return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get());
+						} finally {
+							db.close();
+						}
+					}, () => true);
 				} catch (error) {
 					// A busy or inaccessible SQLite database is an unknown, not a reason to fall back.
 					return error.errcode !== 26;
-				} finally {
-					db?.close();
 				}
 			});
 			parentPort.postMessage(selected);

@@ -1,10 +1,12 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
+	closeSync,
 	existsSync,
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -18,6 +20,7 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { prepare_index_target } from "./index_target";
 import { run_codegraph } from "./run";
 
 let fixture: string | undefined;
@@ -190,6 +193,34 @@ describe.skipIf(process.platform !== "linux")(
 				);
 			});
 		}, 8000);
+
+		test("given a nested database locked for retirement: should leave its schema unknown until the lock is released", async () => {
+			const dir = fake_cli(CLI);
+			const nested = join(dir, "nested");
+			const inner_index = join(nested, ".codegraph");
+			const outer_index = join(dir, ".codegraph");
+			mkdirSync(inner_index, { recursive: true });
+			mkdirSync(outer_index);
+			fixture_db(join(inner_index, "codegraph.db"), "other");
+			fixture_db(join(outer_index, "codegraph.db"));
+			const args = ["unlock", nested];
+			const signal = new AbortController().signal;
+			const fd = openSync(join(inner_index, "codegraph.db.flock"), "a");
+			try {
+				const lock = spawnSync("flock", ["-xn", "3"], {
+					stdio: ["ignore", "ignore", "pipe", fd],
+				});
+				expect(lock.status).toBe(0);
+				expect((await prepare_index_target(args, dir, signal)).directory).toBe(
+					inner_index,
+				);
+			} finally {
+				closeSync(fd);
+			}
+			expect((await prepare_index_target(args, dir, signal)).directory).toBe(
+				outer_index,
+			);
+		});
 
 		test("given fast and progressing readers and a live sync: should let both answer", async () => {
 			const dir = fake_cli(CLI);

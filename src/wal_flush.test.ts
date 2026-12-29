@@ -92,10 +92,14 @@ const flush = (
 	target: { db: string; dev: string; ino: string; log: string },
 	floor = WAL_FLOOR_BYTES,
 	hold_wait_ms = 0,
+	options: { retirement_lock?: boolean } = {},
 ) =>
 	spawnSync(
-		process.execPath,
+		options.retirement_lock ? "flock" : process.execPath,
 		[
+			...(options.retirement_lock
+				? ["-xno", `${target.db}.flock`, process.execPath]
+				: []),
 			"-e",
 			WAL_FLUSH_SCRIPT,
 			target.db,
@@ -169,6 +173,27 @@ describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
 				flush: ["checkpoint"],
 				passive: { busy: 0 },
 			});
+		} finally {
+			rmSync(ws.dir, { recursive: true, force: true });
+		}
+	}, 15000);
+
+	test("given retirement holds the exclusive lock: should leave the WAL until the lock is released", () => {
+		const ws = make_workspace();
+		try {
+			const before = wal_bytes(ws.db);
+			expect(before).toBeGreaterThan(WAL_FLOOR_BYTES);
+			expect(
+				flush(ws, WAL_FLOOR_BYTES, 0, { retirement_lock: true }).status,
+			).toBe(0);
+			expect(records(ws.log).map((r) => r.flush)).toEqual(["skipped"]);
+			expect(wal_bytes(ws.db)).toBe(before);
+			expect(flush(ws).status).toBe(0);
+			expect(records(ws.log).map((r) => r.flush)).toEqual([
+				"skipped",
+				"checkpoint",
+			]);
+			expect(wal_bytes(ws.db)).toBe(0);
 		} finally {
 			rmSync(ws.dir, { recursive: true, force: true });
 		}

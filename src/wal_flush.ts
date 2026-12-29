@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 import { INDEX_DATABASE, OVERLAY_DATABASE } from "./index_target";
 import { descendants, proc_stat } from "./process_tree";
 
@@ -46,6 +47,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const [db, dev, ino, floor, log, hold_wait] = process.argv.slice(1);
 const WRITE_ACTIONS = ["init", "index", "sync"];
+${LEGACY_INDEX_LOCK_SCRIPT}
 const record = (fields) => {
 	try {
 		fs.mkdirSync(path.dirname(log), { recursive: true });
@@ -87,28 +89,9 @@ const write_run_holds = () =>
 		const cli = argv.findIndex((arg) => arg.endsWith("/codegraph.js") || arg.endsWith("/codegraph"));
 		return cli >= 0 && WRITE_ACTIONS.includes(argv[cli + 1]) && holds_database(pid);
 	});
-const main = async () => {
+const checkpoint = (before) => {
+	// A rebuild or retirement can replace the file while we wait.
 	let st;
-	try {
-		st = fs.statSync(db, { bigint: true });
-	} catch {
-		return record({ flush: "skipped", why: "the database is gone" });
-	}
-	if (String(st.dev) !== dev || String(st.ino) !== ino) {
-		return record({ flush: "skipped", why: "another file is at the database path now" });
-	}
-	const wait_until = Date.now() + Number(hold_wait);
-	while (write_run_holds()) {
-		if (Date.now() >= wait_until) {
-			return record({ flush: "skipped", why: "another write run holds the database" });
-		}
-		await require("node:timers/promises").setTimeout(1000);
-	}
-	const before = wal_bytes();
-	if (before <= Number(floor)) {
-		return record({ flush: "skipped", why: "log is at or below the floor", wal_before: before });
-	}
-	// A rebuild can replace the file while we wait. Do not open a changed target.
 	try {
 		st = fs.statSync(db, { bigint: true });
 	} catch {
@@ -139,6 +122,33 @@ const main = async () => {
 	} finally {
 		con.close();
 	}
+};
+const main = async () => {
+	let st;
+	try {
+		st = fs.statSync(db, { bigint: true });
+	} catch {
+		return record({ flush: "skipped", why: "the database is gone" });
+	}
+	if (String(st.dev) !== dev || String(st.ino) !== ino) {
+		return record({ flush: "skipped", why: "another file is at the database path now" });
+	}
+	const wait_until = Date.now() + Number(hold_wait);
+	while (write_run_holds()) {
+		if (Date.now() >= wait_until) {
+			return record({ flush: "skipped", why: "another write run holds the database" });
+		}
+		await require("node:timers/promises").setTimeout(1000);
+	}
+	const before = wal_bytes();
+	if (before <= Number(floor)) {
+		return record({ flush: "skipped", why: "log is at or below the floor", wal_before: before });
+	}
+	if (path.basename(db) !== ${JSON.stringify(INDEX_DATABASE)}) return checkpoint(before);
+
+	return with_legacy_index_lock(db, () => checkpoint(before), () =>
+		record({ flush: "skipped", why: "the retirement lock is held", wal_before: before }),
+	);
 };
 main().catch((err) => record({ flush: "failed", error: String((err && err.message) || err) }));
 `;

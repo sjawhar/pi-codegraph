@@ -125,6 +125,7 @@ codegraph explore "How is authentication established and propagated?" --max-file
 - Reads can finish while a writer holds the index lock. On Linux, if a read makes no progress for two seconds while the same process holds the lock, the extension stops the read and reports `index busy`, with the holder's process ID, action if known, and lock age. A write gives an existing holder two seconds to finish before returning the same error.
 - `unlock` removes a stale index lock only. It does not stop the holder, remove a live lock, or clean up daemon files.
 - A stopped `init`, `index` or `sync` can leave a write-ahead log (`codegraph.db-wal` or `overlay-*.db-wal`). On Linux, the extension checks for other CodeGraph writes visible in its process namespace and then checkpoints the log on CodeGraph's own runtime. It copies frames with `PASSIVE` first and limits the `TRUNCATE` lock wait to one second. A process outside that namespace may still be writing, and a busy checkpoint can leave the log in place. Outcomes are recorded in `$XDG_STATE_HOME/pi-codegraph/wal-flush.jsonl` (default `~/.local/state`).
+- On Linux, the extension uses `flock` to hold a shared lock on `codegraph.db.flock` while its schema check or checkpoint has `codegraph.db` open. A checkpoint skips the log if `codegraph-bases retire-index` holds the exclusive lock.
 
 ## Actions
 
