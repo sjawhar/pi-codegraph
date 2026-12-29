@@ -16,7 +16,8 @@ import type {
 import { afterEach, vi } from "vitest";
 import register_codegraph_extension from "../src/index";
 
-export { ANSWER, CLI, GENERATION, OVERLAY, PREVIOUS, linked_checkout, setup };
+export { ANSWER, CLI, GENERATION, linked_checkout, OVERLAY, PREVIOUS, setup };
+
 const GENERATION = "590bf9d6-e729-4c16-bdab-2a07b16922c6";
 const PREVIOUS = "24ede697-388a-40c3-b815-2ba046de9520";
 const ENGINE = "a".repeat(64);

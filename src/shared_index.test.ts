@@ -14,9 +14,9 @@ import {
 	ANSWER,
 	CLI,
 	GENERATION,
+	linked_checkout,
 	OVERLAY,
 	PREVIOUS,
-	linked_checkout,
 	setup,
 } from "../test/shared_index_fixture";
 
