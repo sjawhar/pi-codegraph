@@ -194,18 +194,29 @@ describe.skipIf(process.platform !== "linux")(
 			});
 		}, 8000);
 
-		test("given a nested database locked for retirement: should leave its schema unknown until the lock is released", async () => {
+		test.each([
+			{ database: "regular file", symlink: false },
+			{ database: "symlink target", symlink: true },
+		])("given a nested database locked for retirement at its $database: should leave its schema unknown until the lock is released", async ({
+			symlink,
+		}) => {
 			const dir = fake_cli(CLI);
 			const nested = join(dir, "nested");
 			const inner_index = join(nested, ".codegraph");
 			const outer_index = join(dir, ".codegraph");
 			mkdirSync(inner_index, { recursive: true });
 			mkdirSync(outer_index);
-			fixture_db(join(inner_index, "codegraph.db"), "other");
+			const inner_db = join(inner_index, "codegraph.db");
+			const physical_db = symlink
+				? join(dir, "other-checkout", ".codegraph", "codegraph.db")
+				: inner_db;
+			if (symlink) mkdirSync(dirname(physical_db), { recursive: true });
+			fixture_db(physical_db, "other");
+			if (symlink) symlinkSync(physical_db, inner_db);
 			fixture_db(join(outer_index, "codegraph.db"));
 			const args = ["unlock", nested];
 			const signal = new AbortController().signal;
-			const fd = openSync(join(inner_index, "codegraph.db.flock"), "a");
+			const fd = openSync(`${physical_db}.flock`, "a");
 			try {
 				const lock = spawnSync("flock", ["-xn", "3"], {
 					stdio: ["ignore", "ignore", "pipe", fd],

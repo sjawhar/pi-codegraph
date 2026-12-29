@@ -152,12 +152,14 @@ function initialized_directory(
 		const worker = new Worker(
 			`
 			const { parentPort, workerData } = require("node:worker_threads");
+			const { realpathSync } = require("node:fs");
 			const { DatabaseSync } = require("node:sqlite");
 			const { join } = require("node:path");
 			${LEGACY_INDEX_LOCK_SCRIPT}
 			const selected = workerData.find((directory) => {
-				const filename = join(directory, ${JSON.stringify(INDEX_DATABASE)});
 				try {
+					const path = join(directory, ${JSON.stringify(INDEX_DATABASE)});
+					const filename = process.platform === "linux" ? realpathSync(path) : path;
 					return with_legacy_index_lock(filename, () => {
 						const db = new DatabaseSync(filename, { readOnly: true });
 						try {
