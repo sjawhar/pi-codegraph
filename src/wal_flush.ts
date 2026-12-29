@@ -1,9 +1,13 @@
 /**
- * SQLite reads the remaining write-ahead log before serving its first query.
- * A stopped write can leave a large log, so the runner records the open
- * database before signaling the process and checkpoints it after the exit.
- * The detached checkpoint runs at idle I/O priority and bounds its wait for
- * other holders. Each outcome is one JSON line in {@link wal_flush_log_path}.
+ * A stopped CodeGraph write can leave a large SQLite write-ahead log.
+ * One stopped `sync` left 456 GB, which later calls spent their deadlines
+ * reading before the first query.
+ *
+ * On Linux, the runner records the open database and its runtime before
+ * signaling the process. After it exits, the detached checkpoint checks for
+ * visible writers, copies frames with PASSIVE, and limits the TRUNCATE lock
+ * wait to one second. Other namespaces can still hold writers.
+ * Each outcome is one JSON line in {@link wal_flush_log_path}.
  */
 
 import { spawn } from "node:child_process";

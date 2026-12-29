@@ -1,4 +1,4 @@
-/** CodeGraph CLI runner with streaming temp-file capture. */
+/** Streams CodeGraph output to a temp file and keeps a bounded head in memory. */
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -74,6 +74,7 @@ const MAX_HEAD_BYTES = 150_000;
 /** Bytes of randomness for temp-file name uniqueness. */
 const RANDOM_BYTES_LENGTH = 4;
 
+/** Starts the requested CodeGraph action with the caller's working directory and cancellation signal. */
 export const run_codegraph = (
 	args: readonly string[],
 	cwd = process.cwd(),

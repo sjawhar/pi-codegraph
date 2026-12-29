@@ -164,7 +164,6 @@ export async function cli_command(
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
-	pin_executable = false,
 ): Promise<CliCommand> {
 	const fallback = {
 		executable: "codegraph",
@@ -178,7 +177,7 @@ export async function cli_command(
 	const entry = await realpath(command);
 	const on_path = {
 		...fallback,
-		executable: pin_executable ? entry : command,
+		executable: command,
 		resolved_path: entry,
 	};
 	if (NPM_SHIM.test(entry)) {
@@ -187,7 +186,7 @@ export async function cli_command(
 		const launcher = await bundled_launcher(entry, cwd, env, signal);
 		const resolved_path = await realpath(launcher);
 		return {
-			executable: pin_executable ? resolved_path : launcher,
+			executable: launcher,
 			args,
 			env,
 			resolved_path,
@@ -209,7 +208,7 @@ export async function cli_command(
 	// Supplying it directly preserves a single, signalable CLI process.
 	const flags = await node_flags(node, cwd, env, signal);
 	return {
-		executable: pin_executable ? await realpath(node) : node,
+		executable: node,
 		args: [...flags, entry, ...args],
 		env,
 		resolved_path: entry,

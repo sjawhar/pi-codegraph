@@ -43,21 +43,21 @@ function read_status(
 	result: RunnerResult,
 	root: string,
 	physical_root: string,
-): Status | RunnerResult {
-	if (result.exit_code !== 0) return result;
+): Status | RunnerResult | undefined {
+	if (result.exit_code !== 0) return undefined;
 	const data = read_json(result.stdout_head);
-	const invalid = response(
-		"CodeGraph status --json did not report index readiness.",
-		-1,
-		result.stderr,
-	);
 	if (
 		!data ||
 		!("initialized" in data) ||
 		typeof data.initialized !== "boolean"
 	)
-		return invalid;
+		return undefined;
 	if (!("mode" in data)) return { mode: "stock" };
+	const invalid = response(
+		"CodeGraph status --json did not report index readiness.",
+		-1,
+		result.stderr,
+	);
 	if (
 		data.mode !== "shared" ||
 		!("state" in data) ||
@@ -76,8 +76,20 @@ function read_status(
 }
 
 function refusal_from(result: RunnerResult): Refusal | undefined {
-	const output = strip_ansi(`${result.stderr}\n${result.stdout_head}`);
-	const state = /\b(base-missing|disk-low|base-withdrawn):/.exec(output)?.[1];
+	const output = strip_ansi(
+		result.exit_code === 0
+			? result.stdout_head
+			: `${result.stderr}\n${result.stdout_head}`,
+	);
+	const match = /\b(base-missing|disk-low|base-withdrawn):/.exec(output);
+	if (!match) return undefined;
+	// A shared status refusal is a standalone warning.
+	if (
+		result.exit_code === 0 &&
+		!/^(?:⚠|\[!\])?$/.test(output.slice(0, match.index).trim())
+	)
+		return undefined;
+	const state = match[1];
 	if (
 		state === "base-missing" ||
 		state === "disk-low" ||
@@ -91,7 +103,7 @@ function refusal_from(result: RunnerResult): Refusal | undefined {
 function guidance(state: Refusal, withdrawn = false): RunnerResult {
 	if (state === "disk-low") {
 		return response(
-			"disk-low: free space on the CodeGraph base store volume, then retry the tool.",
+			"disk-low: the shared base needs more free space on the CodeGraph store volume. Clear your own scratch files on that volume or retry when space is available. The CodeGraph collector manages the store.",
 			0,
 		);
 	}
@@ -126,7 +138,7 @@ export async function run_with_shared_index(
 				const { stdout } = await exec_file(
 					"git",
 					["rev-parse", "--show-toplevel"],
-					{ cwd, signal },
+					{ cwd, signal, timeout: 1000 },
 				);
 				const checkout = stdout.trimEnd();
 				if (isAbsolute(checkout)) root = checkout;
@@ -140,7 +152,6 @@ export async function run_with_shared_index(
 			cwd,
 			process.env,
 			signal ?? new AbortController().signal,
-			true,
 		);
 		const key = JSON.stringify([
 			command.resolved_path,
@@ -150,7 +161,7 @@ export async function run_with_shared_index(
 		]);
 		const exact = { command, checkout_root: root };
 
-		async function probe(): Promise<Status | RunnerResult> {
+		async function probe(): Promise<Status | RunnerResult | undefined> {
 			const cached = readiness.get(physical_root);
 			if (
 				cached?.key === key &&
@@ -163,7 +174,7 @@ export async function run_with_shared_index(
 			readiness.set(physical_root, current);
 			const result = await run(["status", root, "--json"], cwd, signal, exact);
 			const status = read_status(result, root, physical_root);
-			if ("exit_code" in status) {
+			if (!status || "exit_code" in status) {
 				if (readiness.get(physical_root) === current)
 					readiness.delete(physical_root);
 				return status;
@@ -175,13 +186,15 @@ export async function run_with_shared_index(
 		}
 
 		async function execute(
-			status: Status | RunnerResult,
+			status: Status | RunnerResult | undefined,
 			retried = false,
 		): Promise<RunnerResult> {
+			// The CLI checks the source list before writes, even without this probe.
+			if (!status) return run(args, cwd, signal);
 			if ("exit_code" in status) return status;
-			const shared = status.mode === "shared";
+			if (status.mode === "stock") return run(args, cwd, signal);
 			const write_action = WRITE_ACTIONS.includes(action);
-			const needs_base = shared && PREPARE_STATES.includes(status.state);
+			const needs_base = PREPARE_STATES.includes(status.state);
 			if (needs_base) {
 				readiness.delete(physical_root);
 				const prepared = await run(
@@ -237,13 +250,11 @@ export async function run_with_shared_index(
 				if (write_action) return initialized;
 			}
 
-			const result = await run(args, cwd, signal, shared ? exact : { command });
+			const result = await run(args, cwd, signal, exact);
 			if (result.exit_code === 0 && action !== "status") return result;
 			const state = refusal_from(result);
 			const overlay_lost =
-				shared &&
-				result.exit_code !== 0 &&
-				/\bnot-initialized:/.test(result.stderr);
+				result.exit_code !== 0 && /\bnot-initialized:/.test(result.stderr);
 			if (!state && !overlay_lost) return result;
 			readiness.delete(physical_root);
 			if (!retried && !needs_base) return execute(await probe(), true);
