@@ -1,0 +1,204 @@
+import { execFileSync } from "node:child_process";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import type {
+	ExtensionAPI,
+	ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, vi } from "vitest";
+import register_codegraph_extension from "../src/index";
+
+export { ANSWER, CLI, GENERATION, OVERLAY, PREVIOUS, linked_checkout, setup };
+const GENERATION = "590bf9d6-e729-4c16-bdab-2a07b16922c6";
+const PREVIOUS = "24ede697-388a-40c3-b815-2ba046de9520";
+const ENGINE = "a".repeat(64);
+const OVERLAY = `overlay-${ENGINE}.db`;
+const ANSWER = "query result from the requested checkout";
+
+const CLI = `
+const fs = require('node:fs');
+const path = require('node:path');
+const [action, ...args] = process.argv.slice(2);
+if (process.env.FIXTURE_REQUIRE_SHIM && path.basename(process.argv[1]) !== 'codegraph') process.exit(47);
+const positional = ['status', 'init', 'index', 'sync', 'unlock'].includes(action);
+const flag = args.indexOf('--path');
+const requested = path.resolve((positional && !args[0]?.startsWith('-') ? args[0] : flag < 0 ? undefined : args[flag+1]) ?? '.');
+let checkout = requested;
+while (!fs.existsSync(path.join(checkout, '.git')) && path.dirname(checkout) !== checkout) {
+  checkout = path.dirname(checkout);
+}
+const state_at = (dir) => {
+  const file = path.join(dir, 'status.json');
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file)) : {};
+};
+const checkout_state = state_at(checkout);
+const root = checkout_state.mode === 'shared' ? checkout : requested;
+const state_file = path.join(root, 'status.json');
+const indexPath = path.join(root, process.env.CODEGRAPH_DIR ?? '.codegraph');
+const state = state_at(root);
+const mode = state.mode;
+fs.appendFileSync(process.env.FIXTURE_LOG, JSON.stringify([process.argv[1], action, ...args]) + '\\n');
+if (action === 'status') {
+  if (args.includes('--json') && state.probeExit) process.exit(state.probeExit);
+  const status = { initialized: state.initialized ?? (mode === 'shared' && state.state === 'ready'), version: '1.6.4', projectPath: root, indexPath, lastIndexed: null };
+  if (mode === 'shared') Object.assign(status, state);
+  console.log(args.includes('--json') ? JSON.stringify(status) : (state.statusText ?? (mode ? 'Shared status: ' + state.state : 'Stock status')));
+} else if (action === 'init' && mode === 'shared') {
+  if (args[args.indexOf('--base') + 1] !== ${JSON.stringify(GENERATION)} || !args.includes('--base')) {
+    console.error('base-missing: pick a generation with prepare');
+    process.exit(1);
+  }
+  fs.writeFileSync(state_file, JSON.stringify({ ...state, state: 'ready', statusText: undefined, generation: ${JSON.stringify(GENERATION)} }));
+  console.log('Overlay initialized');
+} else if (mode === 'shared' && state.state !== 'ready') {
+  console.error('✗ ' + state.state + ': overlay unavailable');
+  process.exit(1);
+} else if (action === 'init' || action === 'index' || action === 'sync') {
+  console.log(mode ? 'Updated overlay' : 'Stock ' + action);
+} else if (!mode && state.initialized === false) {
+  console.error('✗ CodeGraph not initialized in ' + root + '. Run "codegraph init" first.');
+  process.exit(1);
+} else {
+  console.log(${JSON.stringify(ANSWER)});
+}
+`;
+
+let fixture: string | undefined;
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+	if (fixture) rmSync(fixture, { recursive: true, force: true });
+	fixture = undefined;
+});
+
+function register_tool() {
+	let tool: ToolDefinition | undefined;
+	register_codegraph_extension({
+		on: () => undefined,
+		registerTool: (definition: ToolDefinition) => {
+			tool = definition;
+		},
+	} as unknown as ExtensionAPI);
+	if (!tool) throw new Error("CodeGraph tool was not registered");
+	return tool;
+}
+
+function setup() {
+	const dir = mkdtempSync(join(tmpdir(), "codegraph-shared-test-"));
+	fixture = dir;
+	const root = join(dir, "nested checkout");
+	const store = join(dir, "base store");
+	const log = join(dir, "calls.jsonl");
+	const cli = join(dir, "codegraph");
+	const installed = join(dir, "codegraph-fork");
+	mkdirSync(root);
+	mkdirSync(store);
+	writeFileSync(log, "");
+	writeFileSync(installed, `#!${process.execPath}\n${CLI}`, { mode: 0o700 });
+	symlinkSync(installed, cli);
+	vi.stubEnv("CODEGRAPH_DIR", undefined);
+	vi.stubEnv("CODEGRAPH_SHARED_CONFIG", join(store, "shared.json"));
+	vi.stubEnv("FIXTURE_LOG", log);
+	vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH ?? ""}`);
+	vi.stubEnv("TMPDIR", dir);
+	const prepare_result = (exit: number, output: string, stderr = "") => {
+		writeFileSync(
+			join(dir, "codegraph-bases"),
+			`#!${process.execPath}
+const fs = require('node:fs');
+fs.appendFileSync(process.env.FIXTURE_LOG, JSON.stringify(process.argv.slice(1)) + '\\n');
+console.log(${JSON.stringify(output)});
+console.error(${JSON.stringify(stderr)});
+process.exit(${exit});\n`,
+			{ mode: 0o700 },
+		);
+	};
+	prepare_result(
+		0,
+		JSON.stringify({
+			generation: GENERATION,
+			store: join(store, ENGINE),
+			downloadedBytes: 12,
+			seconds: 0.1,
+		}),
+	);
+	const set_state = (state: object, checkout = root) => {
+		writeFileSync(join(checkout, "status.json"), JSON.stringify(state));
+	};
+	const shared = (state: string, generation?: string, checkout = root) =>
+		set_state(
+			{
+				mode: "shared",
+				state,
+				engine: ENGINE,
+				generation: generation ?? null,
+				repo: "github.com/example/project",
+				store: join(store, ENGINE),
+				differences: state === "ready" ? 0 : null,
+			},
+			checkout,
+		);
+	const tool = register_tool();
+	const run = async (params: Record<string, unknown> = {}, checkout = root) => {
+		const result = await tool.execute(
+			"test",
+			{ action: "search", query: "symbol", project_path: checkout, ...params },
+			undefined,
+			undefined,
+			{} as Parameters<ToolDefinition["execute"]>[4],
+		);
+		const details = result.details;
+		const item = result.content[0];
+		return {
+			text: item?.type === "text" ? item.text : "",
+			exit:
+				details && typeof details === "object" && "exit_code" in details
+					? details.exit_code
+					: undefined,
+		};
+	};
+	const calls = () =>
+		readFileSync(log, "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => (JSON.parse(line) as string[]).slice(1));
+	return {
+		calls,
+		cli,
+		dir,
+		prepare_result,
+		root,
+		run,
+		set_state,
+		shared,
+		store,
+	};
+}
+
+function linked_checkout(dir: string, root: string) {
+	const git = (...args: string[]) =>
+		execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+	git("init");
+	git(
+		"-c",
+		"user.name=Fixture",
+		"-c",
+		"user.email=fixture@example.invalid",
+		"-c",
+		"commit.gpgSign=false",
+		"commit",
+		"--allow-empty",
+		"-m",
+		"fixture",
+	);
+	git("worktree", "add", "--detach", root);
+}

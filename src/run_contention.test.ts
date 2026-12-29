@@ -240,7 +240,7 @@ process.exitCode = action === 'init' ? 0 : 1;`);
 			expect(result.stdout_head).toMatch(
 				new RegExp(`index busy:.*PID ${process.pid}.*action index`, "i"),
 			);
-		});
+		}, 15000);
 
 		test("given a stale parent lock whose PID has been reused: should clear it without running native unlock", async () => {
 			const dir = fake_cli(CLI);

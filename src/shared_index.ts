@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { cli_command } from "./cli_command";
-import { index_request } from "./index_target";
+import { checkout_has_overlay, index_request } from "./index_target";
 import { strip_ansi } from "./output";
 import type { RunCli, RunnerResult } from "./run";
 
@@ -20,6 +20,7 @@ const WRITE_ACTIONS = ["init", "index", "sync"];
 const INIT_FLAGS = ["-f", "--force", "-v", "--verbose", "-q", "--quiet"];
 
 type Status = { mode: "stock" } | { mode: "shared"; state: string };
+type Probe = Status | RunnerResult | { status_error: RunnerResult };
 type CachedStatus = { key: string; expires: number; status?: Status };
 type Refusal = "base-missing" | "disk-low" | "base-withdrawn";
 
@@ -39,6 +40,14 @@ function response(text: string, exit_code: number, stderr = ""): RunnerResult {
 	return { stdout_head: text, stderr, exit_code, temp_file_path: "" };
 }
 
+function invalid_status(result: RunnerResult): RunnerResult {
+	return response(
+		"CodeGraph status --json did not report index readiness.",
+		-1,
+		result.stderr,
+	);
+}
+
 function read_status(
 	result: RunnerResult,
 	root: string,
@@ -46,26 +55,19 @@ function read_status(
 ): Status | RunnerResult | undefined {
 	if (result.exit_code !== 0) return undefined;
 	const data = read_json(result.stdout_head);
+	if (!data) return undefined;
+	const initialized =
+		"initialized" in data && typeof data.initialized === "boolean";
+	if (!("mode" in data)) return initialized ? { mode: "stock" } : undefined;
 	if (
-		!data ||
-		!("initialized" in data) ||
-		typeof data.initialized !== "boolean"
-	)
-		return undefined;
-	if (!("mode" in data)) return { mode: "stock" };
-	const invalid = response(
-		"CodeGraph status --json did not report index readiness.",
-		-1,
-		result.stderr,
-	);
-	if (
+		!initialized ||
 		data.mode !== "shared" ||
 		!("state" in data) ||
 		typeof data.state !== "string" ||
 		!("projectPath" in data) ||
 		typeof data.projectPath !== "string"
 	)
-		return invalid;
+		return invalid_status(result);
 	if (resolve(data.projectPath) !== physical_root) {
 		return response(
 			`CodeGraph resolved ${root} to ${data.projectPath}. Retry with the exact checkout root in project_path.`,
@@ -103,7 +105,7 @@ function refusal_from(result: RunnerResult): Refusal | undefined {
 function guidance(state: Refusal, withdrawn = false): RunnerResult {
 	if (state === "disk-low") {
 		return response(
-			"disk-low: the shared base needs more free space on the CodeGraph store volume. Clear your own scratch files on that volume or retry when space is available. The CodeGraph collector manages the store.",
+			"disk-low: the shared base needs more free space on the CodeGraph store volume. Clear your own scratch files on that volume or retry when space is available. Leave files in the consumer store to CodeGraph.",
 			0,
 		);
 	}
@@ -161,7 +163,7 @@ export async function run_with_shared_index(
 		]);
 		const exact = { command, checkout_root: root };
 
-		async function probe(): Promise<Status | RunnerResult | undefined> {
+		async function probe(): Promise<Probe> {
 			const cached = readiness.get(physical_root);
 			if (
 				cached?.key === key &&
@@ -177,7 +179,12 @@ export async function run_with_shared_index(
 			if (!status || "exit_code" in status) {
 				if (readiness.get(physical_root) === current)
 					readiness.delete(physical_root);
-				return status;
+				return (
+					status ?? {
+						status_error:
+							result.exit_code === 0 ? invalid_status(result) : result,
+					}
+				);
 			}
 			// Invalidated entries stay detached even if this probe finishes later.
 			current.status = status;
@@ -186,11 +193,16 @@ export async function run_with_shared_index(
 		}
 
 		async function execute(
-			status: Status | RunnerResult | undefined,
+			status: Probe,
 			retried = false,
 		): Promise<RunnerResult> {
-			// The CLI checks the source list before writes, even without this probe.
-			if (!status) return run(args, cwd, signal);
+			if ("status_error" in status) {
+				signal?.throwIfAborted();
+				if (await checkout_has_overlay(physical_root))
+					return status.status_error;
+				// The CLI still checks the source list before a write.
+				return run(args, cwd, signal);
+			}
 			if ("exit_code" in status) return status;
 			if (status.mode === "stock") return run(args, cwd, signal);
 			const write_action = WRITE_ACTIONS.includes(action);
@@ -257,7 +269,12 @@ export async function run_with_shared_index(
 				result.exit_code !== 0 && /\bnot-initialized:/.test(result.stderr);
 			if (!state && !overlay_lost) return result;
 			readiness.delete(physical_root);
-			if (!retried && !needs_base) return execute(await probe(), true);
+			if (!retried && !needs_base) {
+				const refreshed = await probe();
+				signal?.throwIfAborted();
+				if ("mode" in refreshed && refreshed.mode === "shared")
+					return execute(refreshed, true);
+			}
 			return state ? guidance(state) : result;
 		}
 

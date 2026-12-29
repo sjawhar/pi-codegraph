@@ -199,6 +199,13 @@ async function directory_entries(directory: string) {
 	}
 }
 
+export async function checkout_has_overlay(root: string): Promise<boolean> {
+	const directory = join(root, await default_directory(root));
+	return (await directory_entries(directory)).some((file) =>
+		OVERLAY_DATABASE.test(file),
+	);
+}
+
 async function assert_local_data(directory: string, signal: AbortSignal) {
 	const data = await optional_stat(directory);
 	if (!data) return [];

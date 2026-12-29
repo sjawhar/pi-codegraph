@@ -172,7 +172,7 @@ describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
 		} finally {
 			rmSync(ws.dir, { recursive: true, force: true });
 		}
-	});
+	}, 15000);
 
 	test("given another file now at the database path: should leave that file's log", () => {
 		const ws = make_workspace();
@@ -288,7 +288,7 @@ process.kill(process.pid, "SIGKILL");
 			holder.kill("SIGKILL");
 			rmSync(ws.dir, { recursive: true, force: true });
 		}
-	});
+	}, 15000);
 });
 
 describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {

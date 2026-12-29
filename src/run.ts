@@ -74,7 +74,10 @@ const MAX_HEAD_BYTES = 150_000;
 /** Bytes of randomness for temp-file name uniqueness. */
 const RANDOM_BYTES_LENGTH = 4;
 
-/** Starts the requested CodeGraph action with the caller's working directory and cancellation signal. */
+/**
+ * Runs one tool action, including shared base preparation when needed.
+ * A failed CLI launch returns a result carrying its diagnostic.
+ */
 export const run_codegraph = (
 	args: readonly string[],
 	cwd = process.cwd(),
