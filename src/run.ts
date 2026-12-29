@@ -15,6 +15,13 @@ import { StringDecoder } from "node:string_decoder";
 import { setTimeout as wait } from "node:timers/promises";
 import { cli_command } from "./cli_command";
 import {
+	cap_message,
+	declined_message,
+	index_size,
+	plan_index_cap,
+	settle_index,
+} from "./index_disk_cap";
+import {
 	busy_message,
 	describe_holder,
 	type HolderObservation,
@@ -56,6 +63,9 @@ export type RunnerResult = {
 const READ_DEADLINE_MS = 10 * 60_000;
 const INDEX_DEADLINE_MS = 30 * 60_000;
 const STOP_GRACE_MS = 15_000;
+
+/** How often a build's index is measured against its disk cap. */
+const CAP_POLL_MS = 1_000;
 
 /**
  * Maximum in-memory head bytes (~3x SDK truncation limit of 50KB).
@@ -126,8 +136,26 @@ export const run_codegraph = (
 			exit_code: -1,
 			temp_file_path: "",
 		});
+		// Set when a build passed its disk cap: what became of the index, once its processes have exited.
+		let settle: (() => Promise<string>) | undefined;
+		// Set when the disk cap left a build to another bound: why, so the result says so whatever its path.
+		let cap_note: string | undefined;
 		const close = async (result: RunnerResult) => {
+			if (cap_note) {
+				result = {
+					...result,
+					stdout_head: `${cap_note}\n${result.stdout_head}`,
+				};
+			}
 			background.abort();
+			if (settle) {
+				const outcome = settle;
+				settle = undefined;
+				result = {
+					...result,
+					stdout_head: `${result.stdout_head}\n${await outcome()}`,
+				};
+			}
 			if (alias && (await descendants_exited(known_children))) {
 				try {
 					await remove_index_alias(alias);
@@ -250,6 +278,11 @@ export const run_codegraph = (
 					await wait(POLL_MS, undefined, { signal: background.signal });
 				}
 			}
+			// A build's own disk bound, taken before the CLI starts so that the free space is the one it begins with.
+			const cap =
+				directory && write_action ? await plan_index_cap(directory) : undefined;
+			cap_note =
+				cap?.kind === "declined" ? declined_message(cap.reason) : cap?.note;
 			if (background.signal.aborted) return;
 			const quiet_write =
 				write_action &&
@@ -307,10 +340,13 @@ export const run_codegraph = (
 				capture("stdout");
 				capture("stderr");
 				background.abort();
-				if (flush_target !== undefined) {
+				// An index the cap removes needs no checkpoint, and one racing the removal could leave a file behind.
+				const removing =
+					settle !== undefined && cap?.kind === "watch" && cap.created;
+				if (flush_target !== undefined && !removing) {
 					void start_wal_flush(flush_target);
-					flush_target = undefined;
 				}
+				flush_target = undefined;
 				if (stop_message) {
 					const message = stop_message;
 					void descendants_exited(known_children).then((exited) => {
@@ -355,7 +391,21 @@ export const run_codegraph = (
 				}
 			});
 
-			if (!directory || write_action || action === "unlock") return;
+			if (!directory || action === "unlock") return;
+			if (write_action) {
+				if (cap?.kind !== "watch") return;
+				while (!background.signal.aborted) {
+					const size = await index_size(cap.directory);
+					if (background.signal.aborted) return;
+					if (size > cap.cap_bytes) {
+						settle = () => settle_index(cap);
+						stop(cap_message(cap, size));
+						return;
+					}
+					await wait(CAP_POLL_MS, undefined, { signal: background.signal });
+				}
+				return;
+			}
 			let previous: HolderObservation | undefined;
 			let last_progress: string | undefined;
 			let idle_since = performance.now();
