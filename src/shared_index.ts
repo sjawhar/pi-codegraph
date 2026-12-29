@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { cli_command } from "./cli_command";
-import { checkout_has_overlay, index_request } from "./index_target";
+import { checkout_overlay_directory, index_request } from "./index_target";
 import { strip_ansi } from "./output";
 import type { RunCli, RunnerResult } from "./run";
 
@@ -20,7 +20,6 @@ const WRITE_ACTIONS = ["init", "index", "sync"];
 const INIT_FLAGS = ["-f", "--force", "-v", "--verbose", "-q", "--quiet"];
 
 type Status = { mode: "stock" } | { mode: "shared"; state: string };
-type Probe = Status | RunnerResult | { status_error: RunnerResult };
 type CachedStatus = { key: string; expires: number; status?: Status };
 type Refusal = "base-missing" | "disk-low" | "base-withdrawn";
 
@@ -105,7 +104,7 @@ function refusal_from(result: RunnerResult): Refusal | undefined {
 function guidance(state: Refusal, withdrawn = false): RunnerResult {
 	if (state === "disk-low") {
 		return response(
-			"disk-low: the shared base needs more free space on the CodeGraph store volume. Clear your own scratch files on that volume or retry when space is available. Leave files in the consumer store to CodeGraph.",
+			"disk-low: CodeGraph needs more free space on the disk that holds its shared bases. Clear only your own scratch files on that disk or retry when space is available.",
 			0,
 		);
 	}
@@ -149,12 +148,8 @@ export async function run_with_shared_index(
 			}
 		}
 		const physical_root = await realpath(root).catch(() => root);
-		const command = await cli_command(
-			[],
-			cwd,
-			process.env,
-			signal ?? new AbortController().signal,
-		);
+		const probe_signal = signal ?? new AbortController().signal;
+		const command = await cli_command([], cwd, process.env, probe_signal);
 		const key = JSON.stringify([
 			command.resolved_path,
 			command.executable,
@@ -163,7 +158,9 @@ export async function run_with_shared_index(
 		]);
 		const exact = { command, checkout_root: root };
 
-		async function probe(): Promise<Probe> {
+		async function probe(
+			allow_stock_fallback: boolean,
+		): Promise<Status | RunnerResult> {
 			const cached = readiness.get(physical_root);
 			if (
 				cached?.key === key &&
@@ -179,12 +176,16 @@ export async function run_with_shared_index(
 			if (!status || "exit_code" in status) {
 				if (readiness.get(physical_root) === current)
 					readiness.delete(physical_root);
-				return (
-					status ?? {
-						status_error:
-							result.exit_code === 0 ? invalid_status(result) : result,
-					}
-				);
+				if (status) return status;
+				if (
+					allow_stock_fallback &&
+					!signal?.aborted &&
+					!(await checkout_overlay_directory(physical_root, probe_signal))
+				) {
+					// The CLI still checks the source list before a write.
+					return { mode: "stock" };
+				}
+				return result.exit_code === 0 ? invalid_status(result) : result;
 			}
 			// Invalidated entries stay detached even if this probe finishes later.
 			current.status = status;
@@ -193,16 +194,9 @@ export async function run_with_shared_index(
 		}
 
 		async function execute(
-			status: Probe,
+			status: Status | RunnerResult,
 			retried = false,
 		): Promise<RunnerResult> {
-			if ("status_error" in status) {
-				signal?.throwIfAborted();
-				if (await checkout_has_overlay(physical_root))
-					return status.status_error;
-				// The CLI still checks the source list before a write.
-				return run(args, cwd, signal);
-			}
 			if ("exit_code" in status) return status;
 			if (status.mode === "stock") return run(args, cwd, signal);
 			const write_action = WRITE_ACTIONS.includes(action);
@@ -270,7 +264,7 @@ export async function run_with_shared_index(
 			if (!state && !overlay_lost) return result;
 			readiness.delete(physical_root);
 			if (!retried && !needs_base) {
-				const refreshed = await probe();
+				const refreshed = await probe(false);
 				signal?.throwIfAborted();
 				if ("mode" in refreshed && refreshed.mode === "shared")
 					return execute(refreshed, true);
@@ -278,7 +272,9 @@ export async function run_with_shared_index(
 			return state ? guidance(state) : result;
 		}
 
-		return await execute(await probe());
+		const status = await probe(true);
+		signal?.throwIfAborted();
+		return await execute(status);
 	} catch (error) {
 		return response(
 			signal?.aborted ? "CodeGraph execution was cancelled." : String(error),

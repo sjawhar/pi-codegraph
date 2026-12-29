@@ -199,11 +199,31 @@ async function directory_entries(directory: string) {
 	}
 }
 
-export async function checkout_has_overlay(root: string): Promise<boolean> {
+export async function checkout_overlay_directory(
+	physical_start: string,
+	signal: AbortSignal,
+	options: { verify_local?: boolean } = {},
+): Promise<string | undefined> {
+	let root = physical_start;
+	for (const parent of ancestors(physical_start)) {
+		signal.throwIfAborted();
+		if (await optional_stat(join(parent, ".git"))) {
+			root = parent;
+			break;
+		}
+	}
 	const directory = join(root, await default_directory(root));
-	return (await directory_entries(directory)).some((file) =>
-		OVERLAY_DATABASE.test(file),
-	);
+	const files = await directory_entries(directory);
+	signal.throwIfAborted();
+	if (!files.some((file) => OVERLAY_DATABASE.test(file))) return;
+	if (
+		options.verify_local &&
+		!(await assert_local_data(directory, signal)).some((file) =>
+			OVERLAY_DATABASE.test(file),
+		)
+	)
+		return;
+	return directory;
 }
 
 async function assert_local_data(directory: string, signal: AbortSignal) {
@@ -334,19 +354,10 @@ export async function prepare_index_target(
 		return { args: local, directory };
 	}
 	if (action === "unlock" && process.env.CODEGRAPH_SHARED_CONFIG) {
-		const directory = join(
-			physical_start,
-			await default_directory(physical_start),
-		);
-		const files = await directory_entries(directory);
-		if (
-			files.some((file) => OVERLAY_DATABASE.test(file)) &&
-			(await assert_local_data(directory, signal)).some((file) =>
-				OVERLAY_DATABASE.test(file),
-			)
-		) {
-			return { args, directory };
-		}
+		const directory = await checkout_overlay_directory(physical_start, signal, {
+			verify_local: true,
+		});
+		if (directory) return { args, directory };
 	}
 	if (worktree) {
 		const fingerprint = createHash("sha256")

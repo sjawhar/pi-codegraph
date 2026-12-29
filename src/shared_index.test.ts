@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
 	ANSWER,
 	CLI,
@@ -17,8 +17,17 @@ import {
 	linked_checkout,
 	OVERLAY,
 	PREVIOUS,
+	SHARED_STATUS,
+	STOCK_READ_REFUSAL,
 	setup,
 } from "../test/shared_index_fixture";
+import type { RunCli } from "./run";
+import { run_with_shared_index } from "./shared_index";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+});
 
 describe.skipIf(process.platform === "win32")(
 	"CodeGraph tool execution",
@@ -87,7 +96,7 @@ describe.skipIf(process.platform === "win32")(
 			vi.spyOn(process, "cwd").mockReturnValue(nested);
 			expect(await ws.run({ project_path: undefined })).toMatchObject({
 				exit: 1,
-				text: expect.stringContaining("not initialized"),
+				text: expect.stringContaining(STOCK_READ_REFUSAL),
 			});
 			expect(ws.calls()).toEqual([
 				["status", nested, "--json"],
@@ -224,11 +233,23 @@ describe.skipIf(process.platform === "win32")(
 			]);
 		});
 
-		test("given a recognized withdrawal and a failed readiness recheck: should keep the withdrawal guidance", async () => {
+		test.each([
+			{ outcome: "fails", probe: { probeExit: 71 } },
+			{
+				outcome: "reports stock readiness",
+				probe: { probeStatus: { initialized: true } },
+			},
+			{
+				outcome: "reports incomplete shared readiness",
+				probe: { probeStatus: { mode: "shared", initialized: null } },
+			},
+		])("given a recognized withdrawal and a readiness recheck that $outcome: should keep the withdrawal guidance", async ({
+			probe,
+		}) => {
 			const ws = setup();
 			ws.shared("ready", PREVIOUS);
 			expect(await ws.run()).toEqual({ text: ANSWER, exit: 0 });
-			ws.set_state({ mode: "shared", state: "base-withdrawn", probeExit: 71 });
+			ws.set_state({ mode: "shared", state: "base-withdrawn", ...probe });
 			const result = await ws.run();
 			expect([result.exit, result.text.startsWith("base-withdrawn:")]).toEqual([
 				0,
@@ -242,15 +263,89 @@ describe.skipIf(process.platform === "win32")(
 			]);
 		});
 
-		test("given a failed probe with a local overlay: should preserve the error without initializing a legacy index", async () => {
+		test.each([
+			{ stage: "initial", actions: ["status"] },
+			{ stage: "second", actions: ["status", "query", "status"] },
+		])("given cancellation during the $stage readiness probe: should stop without running another action", async ({
+			stage,
+			actions,
+		}) => {
+			const ws = setup();
+			const controller = new AbortController();
+			const run = vi.fn<RunCli>();
+			if (stage === "second") {
+				run
+					.mockResolvedValueOnce({
+						stdout_head: JSON.stringify({
+							initialized: true,
+							mode: "shared",
+							state: "ready",
+							projectPath: ws.root,
+						}),
+						exit_code: 0,
+						stderr: "",
+						temp_file_path: "",
+					})
+					.mockResolvedValueOnce({
+						stdout_head: "",
+						exit_code: 1,
+						stderr: "base-withdrawn: fixture withdrew the base",
+						temp_file_path: "",
+					});
+			}
+			run.mockImplementationOnce(async () => {
+				controller.abort();
+				return {
+					stdout_head: "",
+					exit_code: 71,
+					stderr: "fixture readiness probe failed",
+					temp_file_path: "",
+				};
+			});
+			const result = await run_with_shared_index(
+				run,
+				["query", "symbol", "--path", ws.root],
+				ws.root,
+				join(ws.store, "shared.json"),
+				controller.signal,
+			);
+			expect(result.exit_code).toBe(-1);
+			expect(result.stdout_head).toMatch(/cancelled/i);
+			expect(run.mock.calls.map(([args]) => args[0])).toEqual(actions);
+		});
+
+		test.each([
+			{ location: "checkout root", relative: "." },
+			{ location: "subdirectory", relative: "src" },
+		])("given a failed probe at the $location of a linked worktree with an overlay: should preserve its error without starting init", async ({
+			relative,
+		}) => {
 			const ws = setup();
 			linked_checkout(ws.dir, ws.root);
+			const target = join(ws.root, relative);
+			mkdirSync(target, { recursive: true });
 			const index = join(ws.root, ".codegraph");
 			mkdirSync(index);
 			writeFileSync(join(index, OVERLAY), "corrupt overlay");
 			ws.set_state({ mode: "shared", state: "ready", probeExit: 71 });
-			expect((await ws.run({ action: "init" })).exit).toBe(71);
-			expect(ws.calls()).toEqual([["status", ws.root, "--json"]]);
+			expect((await ws.run({ action: "init" }, target)).exit).toBe(71);
+			expect(ws.calls()).toEqual([["status", target, "--json"]]);
+		});
+
+		test("given a failed probe in a nested Git checkout: should ignore the enclosing checkout's overlay", async () => {
+			const ws = setup();
+			execFileSync("git", ["init", "--quiet", ws.root]);
+			const index = join(ws.root, ".codegraph");
+			mkdirSync(index);
+			writeFileSync(join(index, OVERLAY), "enclosing overlay");
+			const nested = join(ws.root, "vendor");
+			execFileSync("git", ["init", "--quiet", nested]);
+			ws.set_state({ initialized: true, probeExit: 71 }, nested);
+			expect(await ws.run({}, nested)).toEqual({ text: ANSWER, exit: 0 });
+			expect(ws.calls()).toEqual([
+				["status", nested, "--json"],
+				["query", "symbol", "--path", nested],
+			]);
 		});
 
 		test("given incomplete shared status: should refuse before executing the action", async () => {
@@ -273,7 +368,7 @@ describe.skipIf(process.platform === "win32")(
 				statusText: `${warning} base-missing: overlay unavailable`,
 			});
 			expect(await ws.run({ action: "status" })).toEqual({
-				text: "Shared status: ready",
+				text: SHARED_STATUS,
 				exit: 0,
 			});
 			expect(ws.calls().map(([action]) => action)).toEqual([
@@ -302,8 +397,11 @@ describe.skipIf(process.platform === "win32")(
 		});
 
 		test.each([
-			0, 1,
-		])("given stock status probe exit %i: should preserve legacy status, query and init", async (probe_exit) => {
+			{ readiness: "is available", probe_exit: 0 },
+			{ readiness: "is unavailable", probe_exit: 1 },
+		])("given a stock checkout whose readiness $readiness: should preserve stock status, query and init", async ({
+			probe_exit,
+		}) => {
 			const ws = setup();
 			const status_text =
 				"CodeGraph Status\n\nℹ Project: /checkout/disk-low:\n⚠ Not initialized";
@@ -318,7 +416,7 @@ describe.skipIf(process.platform === "win32")(
 			});
 			expect(await ws.run()).toMatchObject({
 				exit: 1,
-				text: expect.stringContaining("not initialized"),
+				text: expect.stringContaining(STOCK_READ_REFUSAL),
 			});
 			expect(await ws.run({ action: "init" })).toEqual({
 				text: "Stock init",
@@ -345,9 +443,16 @@ describe.skipIf(process.platform === "win32")(
 			expect(existsSync(lock)).toBe(false);
 		});
 
-		test("given a ready linked checkout: should unlock its local overlay without preparing a base", async () => {
+		test.each([
+			{ location: "checkout root", relative: "." },
+			{ location: "subdirectory", relative: "src" },
+		])("given unlock from the $location of a linked worktree: should clear the overlay lock without preparing a base", async ({
+			relative,
+		}) => {
 			const ws = setup();
 			linked_checkout(ws.dir, ws.root);
+			const target = join(ws.root, relative);
+			mkdirSync(target, { recursive: true });
 			ws.shared("ready", GENERATION);
 			const index = join(ws.root, ".codegraph");
 			mkdirSync(index);
@@ -356,7 +461,7 @@ describe.skipIf(process.platform === "win32")(
 			db.close();
 			const lock = join(index, "codegraph.lock");
 			writeFileSync(lock, "999999999");
-			expect((await ws.run({ action: "unlock" })).exit).toBe(0);
+			expect((await ws.run({ action: "unlock" }, target)).exit).toBe(0);
 			expect({
 				remains: existsSync(lock),
 				prepare_started: ws.calls().some(([action]) => action === "prepare"),

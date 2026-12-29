@@ -13,16 +13,28 @@ import type {
 	ExtensionAPI,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, vi } from "vitest";
+import { onTestFinished, vi } from "vitest";
 import register_codegraph_extension from "../src/index";
 
-export { ANSWER, CLI, GENERATION, linked_checkout, OVERLAY, PREVIOUS, setup };
+export {
+	ANSWER,
+	CLI,
+	GENERATION,
+	linked_checkout,
+	OVERLAY,
+	PREVIOUS,
+	SHARED_STATUS,
+	STOCK_READ_REFUSAL,
+	setup,
+};
 
 const GENERATION = "590bf9d6-e729-4c16-bdab-2a07b16922c6";
 const PREVIOUS = "24ede697-388a-40c3-b815-2ba046de9520";
 const ENGINE = "a".repeat(64);
 const OVERLAY = `overlay-${ENGINE}.db`;
 const ANSWER = "query result from the requested checkout";
+const SHARED_STATUS = "fixture shared status";
+const STOCK_READ_REFUSAL = "fixture declined the stock read";
 
 const CLI = `
 const fs = require('node:fs');
@@ -51,7 +63,7 @@ if (action === 'status') {
   if (args.includes('--json') && state.probeExit) process.exit(state.probeExit);
   const status = { initialized: state.initialized ?? (mode === 'shared' && state.state === 'ready'), version: '1.6.4', projectPath: root, indexPath, lastIndexed: null };
   if (mode === 'shared') Object.assign(status, state);
-  console.log(args.includes('--json') ? JSON.stringify(status) : (state.statusText ?? (mode ? 'Shared status: ' + state.state : 'Stock status')));
+  console.log(args.includes('--json') ? JSON.stringify(state.probeStatus ?? status) : (state.statusText ?? (mode ? ${JSON.stringify(SHARED_STATUS)} : 'Stock status')));
 } else if (action === 'init' && mode === 'shared') {
   if (args[args.indexOf('--base') + 1] !== ${JSON.stringify(GENERATION)} || !args.includes('--base')) {
     console.error('base-missing: pick a generation with prepare');
@@ -65,20 +77,12 @@ if (action === 'status') {
 } else if (action === 'init' || action === 'index' || action === 'sync') {
   console.log(mode ? 'Updated overlay' : 'Stock ' + action);
 } else if (!mode && state.initialized === false) {
-  console.error('✗ CodeGraph not initialized in ' + root + '. Run "codegraph init" first.');
+  console.error(${JSON.stringify(STOCK_READ_REFUSAL)});
   process.exit(1);
 } else {
   console.log(${JSON.stringify(ANSWER)});
 }
 `;
-
-let fixture: string | undefined;
-afterEach(() => {
-	vi.restoreAllMocks();
-	vi.unstubAllEnvs();
-	if (fixture) rmSync(fixture, { recursive: true, force: true });
-	fixture = undefined;
-});
 
 function register_tool() {
 	let tool: ToolDefinition | undefined;
@@ -94,7 +98,7 @@ function register_tool() {
 
 function setup() {
 	const dir = mkdtempSync(join(tmpdir(), "codegraph-shared-test-"));
-	fixture = dir;
+	onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
 	const root = join(dir, "nested checkout");
 	const store = join(dir, "base store");
 	const log = join(dir, "calls.jsonl");
