@@ -6,14 +6,16 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	renameSync,
+	rmSync,
 	statSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { BUILD_GATE } from "./build_gate";
-import { run_codegraph } from "./run";
+import { BUILD_GATE, build_lock_path } from "./build_gate";
+import { type RunnerResult, run_codegraph } from "./run";
 import { fixture_db } from "./test_fixtures";
 import {
 	BUILD_CLI,
@@ -45,6 +47,57 @@ const own_descriptors = (path: string) =>
 			return false;
 		}
 	});
+
+/**
+ * Starts a full build at the default lock path under a home of its own. Once
+ * it runs, empties that home's .cache, as a cache trim that the pod's rules ask
+ * agents for does, and starts a second build. Returns whether the second build
+ * started while the first ran, what it reported, and the times of both.
+ */
+async function trim_during_build(lock_in_cache: boolean) {
+	const dir = fake_cli(BUILD_CLI);
+	const home = join(dir, "home");
+	BUILD_GATE.lock_path = build_lock_path(
+		lock_in_cache
+			? { HOME: home, XDG_STATE_HOME: join(home, ".cache", "state") }
+			: { HOME: home },
+	);
+	const release = join(dir, "release");
+	vi.stubEnv("BUILD_UNTIL", release);
+	const [a, b] = checkouts(dir, "a", "b") as [string, string];
+	const started = (root: string) =>
+		edges(dir).some((edge) => edge.edge === "start" && edge.dir === root);
+	const reports: string[] = [];
+	const first = run_codegraph(["init", a], a);
+	let second: Promise<RunnerResult> | undefined;
+	let second_started = false;
+	try {
+		await vi.waitFor(
+			() => {
+				if (!started(a)) throw new Error("the first build has not started");
+			},
+			{ timeout: 10_000, interval: 20 },
+		);
+		rmSync(join(home, ".cache"), { recursive: true, force: true });
+		second = run_codegraph(["init", b], b, undefined, (text) =>
+			reports.push(text),
+		);
+		await vi.waitFor(
+			() => {
+				if (!reports.length && !started(b))
+					throw new Error("the second build has neither waited nor started");
+			},
+			{ timeout: 15_000, interval: 20 },
+		);
+		second_started = started(b);
+	} finally {
+		writeFileSync(release, "");
+	}
+	const results = await Promise.all([first, second]);
+	expect(results.map((result) => result?.exit_code)).toEqual([0, 0]);
+	const builds = intervals(dir, [a, b]) as [Interval, Interval];
+	return { second_started, reports, builds };
+}
 
 describe.skipIf(process.platform !== "linux")("the pod's build gate", () => {
 	test("given two concurrent full builds: should run them one after the other", async () => {
@@ -113,6 +166,62 @@ describe.skipIf(process.platform !== "linux")("the pod's build gate", () => {
 		}
 		expect((await pending).exit_code).toBe(0);
 		expect(lock_free()).toBe(true);
+	}, 20_000);
+
+	test("given a cache trim during a full build: should keep the next build waiting at the default lock path", async () => {
+		const { second_started, reports, builds } = await trim_during_build(false);
+		expect(second_started).toBe(false);
+		expect(reports[0]).toMatch(/^Waiting for the pod's CodeGraph build lock /);
+		expect(overlap(builds)).toBe(false);
+	}, 45_000);
+
+	test("given a lock file inside the trimmed cache: should let the next build start beside the running one (control)", async () => {
+		const { second_started, builds } = await trim_during_build(true);
+		expect(second_started).toBe(true);
+		expect(overlap(builds)).toBe(true);
+	}, 45_000);
+
+	/** Runs one full build and does `change` to the lock file while it runs. */
+	async function change_lock_during_build(change: (path: string) => void) {
+		const dir = fake_cli(BUILD_CLI);
+		const release = join(dir, "release");
+		vi.stubEnv("BUILD_UNTIL", release);
+		const [a] = checkouts(dir, "a") as [string];
+		const pending = run_codegraph(["init", a], a);
+		try {
+			await vi.waitFor(
+				() => {
+					if (!edges(dir).some((edge) => edge.edge === "start"))
+						throw new Error("the build has not started");
+				},
+				{ timeout: 10_000, interval: 20 },
+			);
+			change(BUILD_GATE.lock_path);
+		} finally {
+			writeFileSync(release, "");
+		}
+		const result = await pending;
+		expect(result.exit_code).toBe(0);
+		return result.stdout_head;
+	}
+	const REPLACED =
+		/CodeGraph's build lock \S+ was replaced during this init: another build may have run at the same time\. Re-run index if the results look wrong\./;
+
+	test.each([
+		["renamed", (path: string) => renameSync(path, `${path}.moved`)],
+		["removed", (path: string) => rmSync(path)],
+	])(
+		"given a lock file %s during a full build: should say at its end that another build may have run beside it",
+		async (_, change) => {
+			expect(await change_lock_during_build(change)).toMatch(REPLACED);
+		},
+		20_000,
+	);
+
+	test("given a lock file left in place during a full build: should say nothing of a replaced lock (control)", async () => {
+		expect(await change_lock_during_build(() => undefined)).not.toMatch(
+			/was replaced during this/,
+		);
 	}, 20_000);
 
 	test("given a finished build and a holder that wrote no record: should not name the finished build", async () => {

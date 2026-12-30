@@ -130,8 +130,11 @@ export const run_codegraph = (
 				}
 			}
 			gate?.release();
-			if (gate?.notes.length)
-				result.stdout_head = `${gate.notes.join("\n")}\n${result.stdout_head}`;
+			const notes = [...(gate?.notes ?? [])];
+			const replaced = gate?.replaced();
+			if (replaced) notes.unshift(replaced);
+			if (notes.length)
+				result.stdout_head = `${notes.join("\n")}\n${result.stdout_head}`;
 			resolve(result);
 		};
 		const failed = (message: string): RunnerResult => ({

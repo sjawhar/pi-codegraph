@@ -1,15 +1,20 @@
 import { spawnSync } from "node:child_process";
 import {
+	closeSync,
 	existsSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
 	renameSync,
+	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { BUILD_GATE } from "./build_gate";
-import { run_codegraph } from "./run";
+import { flock } from "./build_lock";
+import { type RunnerResult, run_codegraph } from "./run";
 import { fixture_db } from "./test_fixtures";
 import {
 	BUILD_CLI,
@@ -130,13 +135,75 @@ describe.skipIf(process.platform !== "linux")(
 				});
 				cancel.abort();
 				expect((await pending).stdout_head).toMatch(/cancelled/);
-				await until("the lock is still held", lock_free, 3000);
+				// The call answers at once; the gate then kills and reaps flock(1) and
+				// runs its flock -n before it lets go. That took 1.3 s at load average
+				// 116 and more than 3 s at 100 to 133, so the wait is a hang guard.
+				await until("the lock is still held", lock_free, 15_000);
 				expect(readFileSync(BUILD_GATE.lock_path, "utf8")).toBe("");
 				expect(edges(dir)).toEqual([]);
 			} finally {
 				try {
 					if (stopped) process.kill(stopped, "SIGKILL");
 				} catch {}
+			}
+		}, 45_000);
+
+		test("given a CLI found missing after the gate let the call in: should refuse and leave the lock free", async () => {
+			const dir = fake_cli("");
+			const [a] = checkouts(dir, "a");
+			// codegraph on PATH resolves to the npm shim, with no package.json and
+			// no bundle beside it, so finding the CLI fails after the gate.
+			const shim = join(
+				dir,
+				"node_modules",
+				"@colbymchenry",
+				"codegraph",
+				"npm-shim.js",
+			);
+			mkdirSync(join(shim, ".."), { recursive: true });
+			writeFileSync(shim, "#!/usr/bin/env node\n", { mode: 0o700 });
+			rmSync(join(dir, "codegraph"));
+			symlinkSync(shim, join(dir, "codegraph"));
+			const result = await run_codegraph(["init", a as string], a);
+			expect(result.exit_code).toBe(-1);
+			expect(result.stdout_head).not.toMatch(/build lock/);
+			expect(existsSync(BUILD_GATE.lock_path)).toBe(true);
+			expect(lock_free()).toBe(true);
+		}, 60_000);
+
+		test("given a cancel while flock(1) waits: should answer only once flock(1) has exited", async () => {
+			const dir = fake_cli(BUILD_CLI);
+			await hold_lock(30);
+			const real = on_path("flock");
+			const pids = join(dir, "flock.pids");
+			writeFileSync(
+				join(dir, "flock"),
+				`#!/bin/sh\necho $$ >> '${pids}'\nexec '${real}' "$@"\n`,
+				{ mode: 0o700 },
+			);
+			const fd = openSync(BUILD_GATE.lock_path, "r");
+			try {
+				const cancel = new AbortController();
+				const pending = flock(
+					fd,
+					["-w", "30"],
+					cancel.signal,
+					performance.now() + 60_000,
+				);
+				let pid = 0;
+				await until("flock(1) does not wait on the lock", () => {
+					if (existsSync(pids)) pid = Number(readFileSync(pids, "utf8"));
+					if (!pid) return false;
+					const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+					return stat.includes("(flock) S");
+				});
+				cancel.abort();
+				expect(await pending).toBe("cancelled");
+				// Read with no await after the answer: a flock(1) that has exited and
+				// been reaped is gone, while one only sent SIGKILL still has a PID.
+				expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+			} finally {
+				closeSync(fd);
 			}
 		}, 30_000);
 
@@ -216,6 +283,54 @@ function projects(dir: string, ...names: string[]) {
 const real = (args: string[]) =>
 	spawnSync(REAL_CLI, args, { encoding: "utf8", timeout: 150_000 });
 
+/**
+ * A codegraph first on PATH that runs the real CLI. An index of `root` waits
+ * once it has deleted the database, as a rebuild does first, until `resume`
+ * is called. Each call logs its start and end.
+ */
+function real_cli_rebuild_paused(dir: string, root: string) {
+	const db = join(root, ".codegraph", "codegraph.db");
+	const deleted = join(dir, "deleted");
+	const resume = join(dir, "resume");
+	const preload = join(dir, "preload.cjs");
+	writeFileSync(
+		preload,
+		`const fs = require("node:fs");
+const rm = fs.rmSync;
+fs.rmSync = function (path, ...rest) {
+	const result = rm.call(this, path, ...rest);
+	if (process.argv[2] === "index" && String(path) === ${JSON.stringify(db)}) {
+		fs.writeFileSync(${JSON.stringify(deleted)}, String(process.pid));
+		const stop = Date.now() + 120000;
+		while (!fs.existsSync(${JSON.stringify(resume)}) && Date.now() < stop)
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+	}
+	return result;
+};
+`,
+	);
+	const trace = join(dir, "real.log");
+	writeFileSync(
+		join(dir, "codegraph"),
+		`#!/bin/sh
+printf 'start %s\\n' "$1" >> '${trace}'
+NODE_OPTIONS="--require=${preload}" '${REAL_CLI}' "$@"
+s=$?
+printf 'end %s\\n' "$1" >> '${trace}'
+exit $s
+`,
+		{ mode: 0o700 },
+	);
+	vi.stubEnv("CODEGRAPH_TELEMETRY_DISABLED", "1");
+	vi.stubEnv("DO_NOT_TRACK", "1");
+	return {
+		deleted: () => existsSync(deleted),
+		resume: () => writeFileSync(resume, ""),
+		trace: () =>
+			existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [],
+	};
+}
+
 describe.skipIf(process.platform !== "linux" || !REAL_CLI)(
 	"the build lock an init holds, with CodeGraph's own CLI",
 	() => {
@@ -250,6 +365,66 @@ describe.skipIf(process.platform !== "linux" || !REAL_CLI)(
 			]);
 		}, 300_000);
 
+		// The review's round-two race: an init whose CLI ran without the lock
+		// made a new database while a rebuild of the same checkout had deleted
+		// its own, and the rebuild then failed. A CLI started by hand takes no
+		// lock at all.
+		test("given an init by hand while a locked index rebuilds the same checkout: should break that rebuild on CodeGraph's schema table (control)", async () => {
+			const dir = fake_cli("");
+			const [a] = projects(dir, "a") as [string];
+			expect(real(["init", a, "--yes"]).stdout).toMatch(/Initialized in /);
+			const cli = real_cli_rebuild_paused(dir, a);
+			const index = run_codegraph(["index", a], a);
+			try {
+				await until(
+					"the index has not deleted the database",
+					cli.deleted,
+					60_000,
+				);
+				expect(lock_free()).toBe(false);
+				const by_hand = real(["init", a, "--yes"]);
+				expect(by_hand.status).toBe(0);
+			} finally {
+				cli.resume();
+			}
+			const rebuilt = await within(150_000, "the index", index);
+			expect(rebuilt.exit_code).not.toBe(0);
+			expect(`${rebuilt.stdout_head}\n${rebuilt.stderr}`).toMatch(
+				/UNIQUE constraint failed: schema_versions\.version/,
+			);
+		}, 300_000);
+
+		test("given the same init through the extension: should refuse while the rebuild holds CodeGraph's own index lock, and the rebuild succeed", async () => {
+			const dir = fake_cli("");
+			const [a] = projects(dir, "a") as [string];
+			expect(real(["init", a, "--yes"]).stdout).toMatch(/Initialized in /);
+			const cli = real_cli_rebuild_paused(dir, a);
+			const index = run_codegraph(["index", a], a);
+			let second: RunnerResult;
+			try {
+				await until(
+					"the index has not deleted the database",
+					cli.deleted,
+					60_000,
+				);
+				second = await within(
+					60_000,
+					"the init",
+					run_codegraph(["init", a], a),
+				);
+			} finally {
+				cli.resume();
+			}
+			const rebuilt = await within(150_000, "the index", index);
+			const index_pid = readFileSync(join(dir, "deleted"), "utf8");
+			expect(second.exit_code).not.toBe(0);
+			expect(second.stdout_head).toMatch(
+				new RegExp(`^CodeGraph index busy: PID ${index_pid}, action index,`),
+			);
+			expect(rebuilt.exit_code).toBe(0);
+			expect(`${rebuilt.stdout_head}\n${rebuilt.stderr}`).not.toMatch(/UNIQUE/);
+			expect(cli.trace()).toEqual(["start index", "end index"]);
+		}, 300_000);
 		test("given an init that holds the lock while another session removes its index: should build in full under the lock while another project's build waits", async () => {
 			const dir = fake_cli("");
 			const [a, b] = projects(dir, "a", "b") as [string, string];

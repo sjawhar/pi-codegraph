@@ -36,17 +36,18 @@ import { memory_headroom, type Unmeasured } from "./memory_headroom";
 const GIB = 1024 ** 3;
 
 /**
- * The pod's lock file: CODEGRAPH_BUILD_LOCK, else ~/.cache/codegraph/build.lock.
- * Not under /tmp: a sandbox can give a builder a /tmp of its own, and tmp
- * cleanup can remove the file while a build holds it. Every builder that sees
- * this path queues on one file; a builder in a mount namespace that does not
- * see it is not serialized with the others.
+ * The pod's lock file: CODEGRAPH_BUILD_LOCK, else codegraph/build.lock under
+ * XDG_STATE_HOME, else under ~/.local/state. Not under /tmp: a sandbox can give
+ * a builder a /tmp of its own, and tmp cleanup can remove the file while a
+ * build holds it. Not under ~/.cache either, which cache trims empty: the next
+ * builder then locks a new file beside the running build. Every builder that
+ * sees this path queues on one file; a builder in a mount namespace that does
+ * not see it is not serialized with the others.
  */
 export function build_lock_path(env: NodeJS.ProcessEnv = process.env) {
-	return (
-		env.CODEGRAPH_BUILD_LOCK ||
-		join(env.HOME || homedir(), ".cache", "codegraph", "build.lock")
-	);
+	const state =
+		env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state");
+	return env.CODEGRAPH_BUILD_LOCK || join(state, "codegraph", "build.lock");
 }
 
 export const BUILD_GATE = {
@@ -88,6 +89,12 @@ export type BuildGate = {
 	hand_over(pid: number | undefined): void;
 	/** Clears this process's holder record and closes its descriptor. */
 	release(): void;
+	/**
+	 * Called once the call has ended: a line for the tool's result when the
+	 * lock's path no longer names the file this gate locked. Another builder
+	 * then locked a new file at that path, maybe while this call built.
+	 */
+	replaced(): string | undefined;
 };
 
 export type GateRefusal = { readonly refused: string };
@@ -148,6 +155,7 @@ export async function enter_build_gate(
 			],
 			hand_over: () => undefined,
 			release: () => undefined,
+			replaced: () => undefined,
 		};
 	const article = /^[aeiou]/.test(job.action) ? "An" : "A";
 	const path = BUILD_GATE.lock_path;
@@ -332,11 +340,18 @@ export async function enter_build_gate(
 			notes.push(
 				`CodeGraph waited ${minutes(memory_waited)} for memory for one build.`,
 			);
+		const held = lock;
 		return {
 			fd: released ? undefined : lock.fd,
 			notes,
 			hand_over,
 			release,
+			// No wait can see a file replaced after this gate's last check; the
+			// call can only say so at its end.
+			replaced: () =>
+				still_at(path, held)
+					? undefined
+					: `CodeGraph's build lock ${path} was replaced during this ${job.action}: another build may have run at the same time. Re-run index if the results look wrong.`,
 		};
 	} catch (error) {
 		// A cancel can land just as flock(1) took the lock on this process's

@@ -18,7 +18,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { BUILD_GATE, build_lock_path, enter_build_gate } from "./build_gate";
@@ -95,18 +95,32 @@ if (!("refused" in result)) result.release();
 console.log(JSON.stringify({ kill, reports, refused: result.refused ?? null }));`;
 
 describe("build_lock_path()", () => {
-	test("given no CODEGRAPH_BUILD_LOCK: should name build.lock under the home's .cache, not /tmp", () => {
+	test("given no CODEGRAPH_BUILD_LOCK: should name build.lock under XDG_STATE_HOME, else under the home's .local/state, never the cache", () => {
+		expect(
+			build_lock_path({ HOME: "/home/someone", XDG_STATE_HOME: "/state" }),
+		).toBe("/state/codegraph/build.lock");
 		expect(build_lock_path({ HOME: "/home/someone" })).toBe(
-			"/home/someone/.cache/codegraph/build.lock",
+			"/home/someone/.local/state/codegraph/build.lock",
 		);
+		expect(
+			build_lock_path({
+				HOME: "/home/someone",
+				XDG_STATE_HOME: "",
+				CODEGRAPH_BUILD_LOCK: "",
+			}),
+		).toBe("/home/someone/.local/state/codegraph/build.lock");
 		expect(build_lock_path({})).toBe(
-			join(homedir(), ".cache", "codegraph", "build.lock"),
+			join(homedir(), ".local", "state", "codegraph", "build.lock"),
 		);
 	});
 
 	test("given CODEGRAPH_BUILD_LOCK: should name that path", () => {
 		expect(
-			build_lock_path({ HOME: "/home/someone", CODEGRAPH_BUILD_LOCK: "/x/l" }),
+			build_lock_path({
+				HOME: "/home/someone",
+				XDG_STATE_HOME: "/state",
+				CODEGRAPH_BUILD_LOCK: "/x/l",
+			}),
 		).toBe("/x/l");
 	});
 });
@@ -356,7 +370,7 @@ describe.skipIf(process.platform !== "linux")("the pod's build lock", () => {
 			const home = mkdtempSync(join(cache, "gate-home-"));
 			scratch.push(home);
 			BUILD_GATE.lock_path = build_lock_path({ HOME: home });
-			mkdirSync(join(home, ".cache", "codegraph"), { recursive: true });
+			mkdirSync(dirname(BUILD_GATE.lock_path), { recursive: true });
 			const holder = spawn(
 				"unshare",
 				[

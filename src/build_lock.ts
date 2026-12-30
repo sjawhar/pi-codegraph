@@ -105,9 +105,10 @@ export function still_at(path: string, lock: Lock) {
  * Runs util-linux flock(1) on the inherited descriptor 3. The lock belongs to
  * the open file description, which this process still holds. A flock(1) that
  * has not answered by `by`, or whose caller cancels, gets SIGKILL whatever its
- * state, stopped included, and the result waits for its exit: no copy of the
- * descriptor outlives the call, so a cancelled or stuck helper never keeps the
- * lock. "late" past `by`, "cancelled" on the signal.
+ * state, stopped included, and this function answers only once it has exited:
+ * no flock(1) holds a copy of the descriptor after the answer, so a cancelled
+ * or stuck helper never keeps the lock. "late" past `by`, "cancelled" on the
+ * signal.
  */
 export function flock(
 	fd: number,
