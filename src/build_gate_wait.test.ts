@@ -128,15 +128,18 @@ describe.skipIf(process.platform !== "linux")("the gate's memory wait", () => {
 		const [a] = checkouts(dir, "a");
 		BUILD_GATE.headroom_bytes = 5 * GIB;
 		BUILD_GATE.poll_ms = 100;
-		BUILD_GATE.wait_ms = 3000;
+		// The row tests what the refusal says, not how long the wait is. The wait
+		// also covers taking the lock, and a loaded pod can take seconds to start
+		// flock(1): a 3 s wait then ended before the first reading under the lock.
+		BUILD_GATE.wait_ms = 15_000;
 		cgroup_fixture(dir, { "": level(10 * GIB, 8 * GIB) });
 		const result = await run_codegraph(["init", a as string], a);
 		expect(result.exit_code).toBe(-1);
 		expect(result.stdout_head).toMatch(
-			/did not start the init: 4\.0 GiB of memory is free .* and that stayed so to the end of its 3 s wait/,
+			/did not start the init: 4\.0 GiB of memory is free .* and that stayed so to the end of its 15 s wait/,
 		);
 		expect(existsSync(join(dir, "builds.jsonl"))).toBe(false);
-	}, 20_000);
+	}, 30_000);
 
 	test("given a memory limit below one build's need and 75% of it free: should start without waiting (control)", async () => {
 		const dir = fake_cli(BUILD_CLI);
@@ -159,7 +162,8 @@ describe.skipIf(process.platform !== "linux")("the gate's memory wait", () => {
 		const [a] = checkouts(dir, "a");
 		BUILD_GATE.headroom_bytes = 9 * GIB;
 		BUILD_GATE.poll_ms = 100;
-		BUILD_GATE.wait_ms = 3000;
+		// As above: a 15 s wait, as taking the lock can use seconds of a short one.
+		BUILD_GATE.wait_ms = 15_000;
 		const used = 8 * GIB - 128 * 1024 ** 2;
 		const root = cgroup_fixture(dir, {
 			"": {
@@ -181,10 +185,10 @@ describe.skipIf(process.platform !== "linux")("the gate's memory wait", () => {
 		);
 		expect(result.exit_code).toBe(-1);
 		expect(result.stdout_head).toContain(
-			`did not start the init: ${figures}, and that stayed so to the end of its 3 s wait`,
+			`did not start the init: ${figures}, and that stayed so to the end of its 15 s wait`,
 		);
 		expect(existsSync(join(dir, "builds.jsonl"))).toBe(false);
-	}, 20_000);
+	}, 30_000);
 
 	test("given a cgroup that cannot be placed: should refuse before it queues, naming what it could not read", async () => {
 		const dir = fake_cli(BUILD_CLI);

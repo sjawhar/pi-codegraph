@@ -36,18 +36,31 @@ export async function reset_gate() {
 }
 
 // A full build that logs its PID when it starts and when it ends, and takes
-// 1.2 s. The builds are real processes that contend for flock(2), so the
-// overlap under test is in wall-clock time; fake timers cannot drive it.
+// 1.2 s, or, when BUILD_UNTIL names a file, runs until the test creates it. The
+// builds are real processes that contend for flock(2), so the overlap under
+// test is in wall-clock time; fake timers cannot drive it.
 export const BUILD_CLI = `const fs = require('node:fs');
 const path = require('node:path');
 const [action, dir] = process.argv.slice(2);
 const log = (edge) => fs.appendFileSync(process.env.BUILD_LOG, JSON.stringify({ dir, edge, pid: process.pid, at: Date.now() }) + '\\n');
-log('start');
-setTimeout(() => {
+const end = () => {
   fs.mkdirSync(path.join(dir, '.codegraph'), { recursive: true });
   log('end');
   console.log(action + ' done');
-}, Number(process.env.BUILD_MS ?? 1200));`;
+};
+log('start');
+const until = process.env.BUILD_UNTIL;
+if (until) {
+  // A minute at most, so a test that never creates the file leaves no process.
+  const stop = Date.now() + 60000;
+  const poll = setInterval(() => {
+    if (!fs.existsSync(until) && Date.now() < stop) return;
+    clearInterval(poll);
+    end();
+  }, 20);
+} else {
+  setTimeout(end, 1200);
+}`;
 
 // CodeGraph's init as 1.6.4's runInit has it: a checkout whose database exists
 // is "Already initialized" and builds nothing. Each call logs whether the pod's

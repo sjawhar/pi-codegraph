@@ -158,6 +158,10 @@ describe.skipIf(process.platform !== "linux")(
 			});
 		}, 8000);
 
+		// The row claims that both readers answer, not how fast: the progressing
+		// reader must not be stopped as idle while the sync holds the index. Its
+		// limit is the config's 30 s, which only stops a hang; a loaded pod takes
+		// seconds to start each reader.
 		test("given fast and progressing readers and a live sync: should let both answer", async () => {
 			const dir = fake_cli(CLI);
 			await during_sync(dir, async () => {
@@ -170,7 +174,7 @@ describe.skipIf(process.platform !== "linux")(
 					"query result",
 				]);
 			});
-		}, 8000);
+		});
 
 		test("given a live writer: should not send another sync to that index", async () => {
 			const dir = fake_cli(CLI);
@@ -276,7 +280,9 @@ setTimeout(()=>{},60000);`);
 				controller.signal,
 			);
 			try {
-				const until = performance.now() + 3000;
+				// A setup wait, not what the row tests: a loaded pod can take seconds to
+				// start the launcher and its child.
+				const until = performance.now() + 15_000;
 				while (!existsSync(ready) && performance.now() < until) await wait(10);
 				expect(existsSync(ready)).toBe(true);
 				controller.abort();

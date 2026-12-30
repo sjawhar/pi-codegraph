@@ -83,27 +83,34 @@ describe.skipIf(process.platform !== "linux")("the pod's build gate", () => {
 
 	test("given a running full build: should leave the lock to the CLI alone, under the CLI's PID", async () => {
 		const dir = fake_cli(BUILD_CLI);
-		vi.stubEnv("BUILD_MS", "2000");
+		// The build runs until the row has read the lock. A build on a clock can end
+		// first on a loaded pod, and its lock is then free.
+		const release = join(dir, "release");
+		vi.stubEnv("BUILD_UNTIL", release);
 		const [a] = checkouts(dir, "a");
 		const pending = run_codegraph(["init", a as string], a);
-		const start = await vi.waitFor(
-			() => {
-				const found = edges(dir).find((edge) => edge.edge === "start");
-				if (!found) throw new Error("the build has not started");
-				return found;
-			},
-			{ timeout: 10_000, interval: 20 },
-		);
-		const [pid, action, , root] = readFileSync(BUILD_GATE.lock_path, "utf8")
-			.trimEnd()
-			.split("\n");
-		expect({ pid: Number(pid), action, root }).toEqual({
-			pid: start.pid,
-			action: "init",
-			root: a,
-		});
-		expect(own_descriptors(BUILD_GATE.lock_path)).toEqual([]);
-		expect(lock_free()).toBe(false);
+		try {
+			const start = await vi.waitFor(
+				() => {
+					const found = edges(dir).find((edge) => edge.edge === "start");
+					if (!found) throw new Error("the build has not started");
+					return found;
+				},
+				{ timeout: 10_000, interval: 20 },
+			);
+			const [pid, action, , root] = readFileSync(BUILD_GATE.lock_path, "utf8")
+				.trimEnd()
+				.split("\n");
+			expect({ pid: Number(pid), action, root }).toEqual({
+				pid: start.pid,
+				action: "init",
+				root: a,
+			});
+			expect(own_descriptors(BUILD_GATE.lock_path)).toEqual([]);
+			expect(lock_free()).toBe(false);
+		} finally {
+			writeFileSync(release, "");
+		}
 		expect((await pending).exit_code).toBe(0);
 		expect(lock_free()).toBe(true);
 	}, 20_000);
@@ -132,7 +139,10 @@ describe.skipIf(process.platform !== "linux")("the pod's build gate", () => {
 		cgroup_fixture(dir, { "": level(10 * GIB, 8 * GIB) });
 		BUILD_GATE.headroom_bytes = 5 * GIB;
 		BUILD_GATE.poll_ms = 100;
-		BUILD_GATE.wait_ms = 3000;
+		// The refusal must name the memory it read under the lock. The wait also
+		// covers taking the lock, and a loaded pod can take seconds to start
+		// flock(1): a 3 s wait could end before that reading.
+		BUILD_GATE.wait_ms = 15_000;
 		const refused = await run_codegraph(["init", a as string], a);
 		expect(refused.stdout_head).toMatch(/did not start the init: 4\.0 GiB/);
 		await hold_lock(30);
@@ -141,7 +151,7 @@ describe.skipIf(process.platform !== "linux")("the pod's build gate", () => {
 		expect(result.stdout_head).toMatch(
 			/for the whole 1 s wait \(its holder left no live record\)/,
 		);
-	}, 20_000);
+	}, 45_000);
 
 	test("given a warm-up build that holds the lock: should name it, wait, and start once it ends", async () => {
 		const dir = fake_cli(BUILD_CLI);
