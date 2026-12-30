@@ -3,11 +3,14 @@
  * flags every supported action emits.
  */
 
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
+import { join } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-import { describe, expect, test, vi } from "vitest";
+import { afterAll, describe, expect, test, vi } from "vitest";
 import { DESCRIPTORS } from "./descriptors";
 import { route_action } from "./router";
+import { run_codegraph } from "./run";
 
 /** Extracts the first text item from a route_action result (for test assertions). */
 const text_from = (result: AgentToolResult<unknown>): string => {
@@ -77,10 +80,69 @@ describe("route_action: execution", () => {
 	test("given action init with non-home project_path: should execute via run_codegraph (now wired in Task 3)", async () => {
 		const result = await route_action({
 			action: "init",
-			project_path: "/tmp/my-project",
+			project_path: os.tmpdir(),
 		});
 		expect(result.content).toEqual([{ type: "text", text: "mocked output" }]);
 		expect(result.details).toBeDefined();
+	});
+});
+
+describe("route_action: project_path refusals", () => {
+	const scratch = mkdtempSync(join(os.tmpdir(), "codegraph-route-"));
+	afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+	const runs = () => vi.mocked(run_codegraph).mock.calls.length;
+
+	test.each([
+		"init",
+		"index",
+		"sync",
+		"unlock",
+		"status",
+	])("given %s with a project_path that starts with -: should refuse it as an option and not run the CLI", async (action) => {
+		const before = runs();
+		const text = text_from(
+			await route_action({ action, project_path: "--help" }),
+		);
+		expect(text).toBe(
+			`CodeGraph did not run ${action}: project_path "--help" starts with "-", so this tool does not take it for a directory. Pass "./--help" if it names one.`,
+		);
+		expect(runs()).toBe(before);
+	});
+
+	test.each([
+		"init",
+		"index",
+	])("given %s of a path that does not exist: should refuse, run no CLI and create nothing", async (action) => {
+		const missing = join(scratch, `missing-${action}`);
+		const before = runs();
+		const text = text_from(
+			await route_action({ action, project_path: missing }),
+		);
+		expect(text).toBe(
+			`CodeGraph did not run ${action}: ${missing} is not an existing directory.`,
+		);
+		expect(runs()).toBe(before);
+		expect(existsSync(missing)).toBe(false);
+	});
+
+	test("given init of a regular file: should refuse it as no directory", async () => {
+		const file = join(scratch, "a-file");
+		writeFileSync(file, "");
+		const before = runs();
+		expect(
+			text_from(await route_action({ action: "init", project_path: file })),
+		).toBe(`CodeGraph did not run init: ${file} is not an existing directory.`);
+		expect(runs()).toBe(before);
+	});
+
+	test("given init of an existing directory (control): should run the CLI on it", async () => {
+		const before = runs();
+		await route_action({ action: "init", project_path: scratch });
+		expect(runs()).toBe(before + 1);
+		expect(vi.mocked(run_codegraph).mock.calls.at(-1)?.[0]).toEqual([
+			"init",
+			scratch,
+		]);
 	});
 });
 
@@ -194,7 +256,7 @@ describe("route_action: force guard", () => {
 	test("given index with force and explicit non-home path: should execute", async () => {
 		const result = await route_action({
 			action: "index",
-			project_path: "/tmp/my-project",
+			project_path: os.tmpdir(),
 			force: true,
 		});
 		expect(result.content).toEqual([{ type: "text", text: "mocked output" }]);

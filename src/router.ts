@@ -7,6 +7,7 @@
  * Includes a force guard that prevents destructive init/index on home/root.
  */
 
+import { stat } from "node:fs/promises";
 import os from "node:os";
 import { resolve } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -26,6 +27,29 @@ const has_param = (params: Record<string, unknown>, name: string): boolean => {
 		return value.length > 0;
 	}
 	return false;
+};
+
+/**
+ * Refuses a project_path the CLI could read as an option, and an init or
+ * index of a path that is not an existing directory: CodeGraph's init
+ * creates the directory it is given.
+ */
+const path_refusal = async (
+	action: string,
+	project_path: string,
+): Promise<string | undefined> => {
+	if (project_path.startsWith("-")) {
+		return `CodeGraph did not run ${action}: project_path "${project_path}" starts with "-", so this tool does not take it for a directory. Pass "./${project_path}" if it names one.`;
+	}
+	if (action !== "init" && action !== "index") return undefined;
+	const path = resolve(project_path);
+	const directory = await stat(path).then(
+		(found) => found.isDirectory(),
+		() => false,
+	);
+	return directory
+		? undefined
+		: `CodeGraph did not run ${action}: ${path} is not an existing directory.`;
 };
 
 /** Windows drive-letter root pattern (e.g. "C:", "D:\\"). */
@@ -146,6 +170,15 @@ const execute_wired = async (
 		};
 	}
 	const { project_path } = params;
+	if (typeof project_path === "string" && project_path) {
+		const refused = await path_refusal(action, project_path);
+		if (refused) {
+			return {
+				content: [{ type: "text" as const, text: refused }],
+				details: {},
+			};
+		}
+	}
 	const args = descriptor.build_args!(
 		typeof project_path === "string" && project_path
 			? { ...params, project_path: resolve(project_path) }
