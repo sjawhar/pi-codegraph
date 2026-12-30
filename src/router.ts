@@ -104,8 +104,11 @@ const missing_param_text = (action: string, name: string): string => {
 	);
 };
 
-/**
- * Executes a wired action: validates params, builds CLI args, runs codegraph.
+/** Receives a partial result while a long action waits or works. */
+export type ToolUpdate = (
+	partial: AgentToolResult<Record<string, unknown>>,
+) => void;
+
 /**
  * Executes a wired action: validates params, builds CLI args, runs codegraph,
  * and formats the output.
@@ -115,6 +118,7 @@ const execute_wired = async (
 	descriptor: NonNullable<(typeof DESCRIPTORS)[string]>,
 	params: Record<string, unknown>,
 	signal?: AbortSignal,
+	on_update?: ToolUpdate,
 ): Promise<AgentToolResult<Record<string, unknown>>> => {
 	for (const name of descriptor.required) {
 		if (!has_param(params, name)) {
@@ -147,7 +151,14 @@ const execute_wired = async (
 			? { ...params, project_path: resolve(project_path) }
 			: params,
 	);
-	const runner_result = await run_codegraph(args, undefined, signal);
+	const runner_result = await run_codegraph(
+		args,
+		undefined,
+		signal,
+		on_update &&
+			((text) =>
+				on_update({ content: [{ type: "text" as const, text }], details: {} })),
+	);
 	return format_output(runner_result, { action }) as AgentToolResult<
 		Record<string, unknown>
 	>;
@@ -164,6 +175,7 @@ const execute_wired = async (
 export const route_action = async (
 	params: Record<string, unknown>,
 	signal?: AbortSignal,
+	on_update?: ToolUpdate,
 ): Promise<AgentToolResult<Record<string, unknown>>> => {
 	const action = typeof params.action === "string" ? params.action : "";
 	if (action === "help") {
@@ -209,5 +221,5 @@ export const route_action = async (
 			details: {},
 		};
 	}
-	return execute_wired(action, descriptor, params, signal);
+	return execute_wired(action, descriptor, params, signal, on_update);
 };
