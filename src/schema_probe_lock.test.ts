@@ -149,3 +149,34 @@ describe.skipIf(process.platform !== "linux")(
 		});
 	},
 );
+
+describe("prepare_index_target()", () => {
+	test.each([
+		"darwin",
+		"win32",
+	])("given a nested database without a nodes table on %s: should select the initialized parent", async (platform) => {
+		const dir = mkdtempSync(join(tmpdir(), "codegraph-schema-"));
+		fixture = dir;
+		vi.stubEnv("CODEGRAPH_DIR", undefined);
+		const nested = join(dir, "nested");
+		const inner_index = join(nested, ".codegraph");
+		const outer_index = join(dir, ".codegraph");
+		mkdirSync(inner_index, { recursive: true });
+		mkdirSync(outer_index);
+		fixture_db(join(inner_index, "codegraph.db"), "other");
+		fixture_db(join(outer_index, "codegraph.db"));
+
+		const original = process.platform;
+		Object.defineProperty(process, "platform", { value: platform });
+		try {
+			const target = await prepare_index_target(
+				["unlock", nested],
+				dir,
+				new AbortController().signal,
+			);
+			expect(target.directory).toBe(outer_index);
+		} finally {
+			Object.defineProperty(process, "platform", { value: original });
+		}
+	});
+});

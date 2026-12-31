@@ -27,6 +27,7 @@ import {
 	cli_sqlite_runtime,
 } from "./cli_command";
 import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
+import { probe_schema_in_thread, SCHEMA_SELECT } from "./schema_probe_thread";
 
 export const INDEX_DATABASE = "codegraph.db";
 export const OVERLAY_DATABASE = /^overlay-[a-f0-9]{64}\.db$/;
@@ -160,7 +161,7 @@ const selected = directories.find((directory) => {
 	const unknown = (error) => error?.errcode !== 26;
 	try {
 		return with_legacy_database({ db, extension, mode: "ro" }, (connection) =>
-			Boolean(connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get()),
+			Boolean(connection.prepare(${JSON.stringify(SCHEMA_SELECT)}).get()),
 			(_reason, error) => unknown(error));
 	} catch (error) {
 		return unknown(error);
@@ -170,7 +171,7 @@ process.stdout.write(JSON.stringify(selected ?? null));
 `;
 
 // Match the CLI's read-only schema check only when selecting between indexes or
-// acting on the lock ourselves. The subprocess isolates SQLite's global VFS.
+// acting on the lock ourselves. On Linux a subprocess isolates SQLite's global VFS.
 async function initialized_directory(
 	directories: string[],
 	cwd: string,
@@ -178,8 +179,9 @@ async function initialized_directory(
 	command?: CliCommand,
 ): Promise<string | undefined> {
 	signal.throwIfAborted();
-	if (directories.length === 0 || process.platform !== "linux")
-		return directories[0];
+	if (directories.length === 0) return undefined;
+	if (process.platform !== "linux")
+		return probe_schema_in_thread(directories, INDEX_DATABASE, signal);
 	try {
 		const cli = command ?? (await cli_command([], cwd, process.env, signal));
 		const sqlite = await cli_sqlite_runtime(cli, cwd, signal);
