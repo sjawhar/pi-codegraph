@@ -2,7 +2,14 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, open, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import {
+	basename,
+	delimiter,
+	dirname,
+	isAbsolute,
+	join,
+	resolve,
+} from "node:path";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 
@@ -210,6 +217,31 @@ export async function cli_sqlite_runtime(
 	return undefined;
 }
 
+async function mise_codegraph(
+	mise: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+) {
+	try {
+		const { stdout } = await exec_file(mise, ["which", "codegraph"], {
+			cwd,
+			env,
+			signal,
+			timeout: 2000,
+		});
+		const path = stdout.trimEnd();
+		if (!isAbsolute(path)) return undefined;
+		await access(path, constants.X_OK);
+		if ((await stat(path)).isFile() && (await realpath(path)) !== mise)
+			return path;
+	} catch {
+		signal.throwIfAborted();
+		// A missing mise tool still reports the shim's own failure when run.
+	}
+	return undefined;
+}
+
 export async function cli_command(
 	args: readonly string[],
 	cwd: string,
@@ -226,9 +258,13 @@ export async function cli_command(
 		resolved_path: "codegraph",
 	};
 	if (process.platform === "win32") return fallback;
-	const command = await executable("codegraph", cwd, env, signal);
+	let command = await executable("codegraph", cwd, env, signal);
 	if (!command) return fallback;
-	const entry = await realpath(command);
+	let entry = await realpath(command);
+	if (basename(entry) === "mise") {
+		command = (await mise_codegraph(entry, cwd, env, signal)) ?? command;
+		entry = await realpath(command);
+	}
 	const on_path = {
 		...fallback,
 		executable: command,

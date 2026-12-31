@@ -36,9 +36,8 @@ const load_legacy_sqlite = (extension) => {
 	const { DatabaseSync } = require("node:sqlite");
 	const bootstrap = new DatabaseSync(":memory:", { allowExtension: true });
 	try {
-		bootstrap.loadExtension(extension, "sqlite3_codegraph_guarded_vfs_init");
-		// Check that both entry points are available before opening the index.
 		bootstrap.loadExtension(extension, provenance_entry);
+		bootstrap.loadExtension(extension, "sqlite3_codegraph_guarded_vfs_init");
 	} finally {
 		bootstrap.close();
 	}
@@ -56,14 +55,7 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 	const same = (a, b) => b && a.dev === b.dev && a.ino === b.ino;
 	const entry = (name) => fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
 	const held = [];
-	const lock = (name, flags, kind) => {
-		// O_NONBLOCK prevents a replaced sidecar FIFO from blocking the open.
-		const fd = fs.openSync(name, flags, 0o666);
-		const file = { name, fd };
-		held.push(file);
-		file.st = fs.fstatSync(fd, { bigint: true });
-		if (!file.st[kind]()) throw new Error("unsafe index lock: " + name);
-		// The subprocess locks the inherited open file description.
+	const shared_lock = (fd, name) => {
 		const busy = 75;
 		const result = spawnSync("flock", ["-sn", "-E", String(busy), "3"], {
 			stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8",
@@ -73,6 +65,15 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 		if (result.status !== 0) {
 			throw new Error("could not lock " + name + ": " + (result.stderr?.trim() || "flock failed"));
 		}
+	};
+	const lock = (name, flags, kind) => {
+		// O_NONBLOCK prevents a replaced sidecar FIFO from blocking the open.
+		const fd = fs.openSync(name, flags, 0o666);
+		const file = { name, fd };
+		held.push(file);
+		file.st = fs.fstatSync(fd, { bigint: true });
+		if (!file.st[kind]()) throw new Error("unsafe index lock: " + name);
+		shared_lock(fd, name);
 		return file;
 	};
 	const mounted_file = (filename) => {
@@ -84,7 +85,15 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 	let connection;
 	try {
 		try {
-			const DatabaseSync = load_legacy_sqlite(extension);
+			let DatabaseSync;
+			let guarded = true;
+			try {
+				DatabaseSync = load_legacy_sqlite(extension);
+			} catch (error) {
+				if (mode !== "ro") throw error;
+				DatabaseSync = require("node:sqlite").DatabaseSync;
+				guarded = false;
+			}
 			const filename = fs.realpathSync(db);
 			const directory = dirname(filename);
 			const selected_directory = entry(directory);
@@ -121,20 +130,48 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 			revalidate();
 
 			const uri = pathToFileURL(anchored_db);
-			uri.searchParams.set("vfs", "codegraph-guarded");
-			uri.searchParams.set("codegraph_retirement", "1");
 			uri.searchParams.set("mode", mode);
-			uri.searchParams.set("codegraph_inode", identity);
+			let prior;
+			if (guarded) {
+				uri.searchParams.set("vfs", "codegraph-guarded");
+				uri.searchParams.set("codegraph_retirement", "1");
+				uri.searchParams.set("codegraph_inode", identity);
+			} else {
+				// Stock SQLite resolves procfs paths by name. Hold the captured inode
+				// before the open and verify SQLite's own descriptor before any query.
+				lock(anchored_db, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, "isFile");
+				revalidate();
+				prior = new Set(fs.readdirSync("/proc/self/fd").filter((fd) =>
+					fs.statSync("/proc/self/fd/" + fd, { throwIfNoEntry: false })));
+			}
 			legacy_test_barrier("BEFORE_OPEN");
-			// The VFS checks the inode and takes a shared flock on SQLite's own descriptor.
-			connection = new DatabaseSync(uri.href, { readOnly: mode === "ro", allowExtension: true });
+			try {
+				connection = new DatabaseSync(uri.href, { readOnly: mode === "ro", allowExtension: guarded });
+			} finally {
+				legacy_test_barrier("CONSTRUCTED");
+			}
 			revalidate();
 			legacy_test_barrier("AFTER_OPEN");
 			revalidate();
-			connection.loadExtension(extension, provenance_entry);
-			connection.enableLoadExtension(false);
-			const result = connection.prepare("SELECT codegraph_legacy_file_has_moved() AS moved").get();
-			if (result?.moved !== 0) throw new Error("the opened database has moved");
+			if (guarded) {
+				connection.loadExtension(extension, provenance_entry);
+				connection.enableLoadExtension(false);
+				legacy_test_barrier("BEFORE_PROVENANCE");
+				const result = connection.prepare("SELECT codegraph_legacy_file_has_moved() AS moved").get();
+				if (result?.moved !== 0) throw new Error("the opened database has moved");
+			} else {
+				const descriptor = fs.readdirSync("/proc/self/fd").find((fd) =>
+					!prior.has(fd) && same(selected_database,
+						fs.statSync("/proc/self/fd/" + fd, { bigint: true, throwIfNoEntry: false })));
+				if (descriptor === undefined) throw new Error("SQLite did not open the locked database");
+				shared_lock(Number(descriptor), filename);
+				revalidate();
+			}
+			if (legacy_test_path("AFTER_WAL_OPEN")) {
+				// SQLite opens WAL and SHM on its first database read, not during construction.
+				connection.prepare("PRAGMA schema_version").get();
+				legacy_test_barrier("AFTER_WAL_OPEN");
+			}
 		} catch (error) {
 			return on_unavailable("Cannot verify the SQLite retirement lock: " + error.message, error);
 		}

@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	lstat,
@@ -20,14 +19,15 @@ import {
 	relative,
 	resolve,
 } from "node:path";
-import { promisify } from "node:util";
 import {
 	type CliCommand,
 	cli_command,
 	cli_sqlite_runtime,
 } from "./cli_command";
-import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
-import { probe_schema_in_thread, SCHEMA_SELECT } from "./schema_probe_thread";
+import {
+	probe_schema_in_thread,
+	probe_schema_on_linux,
+} from "./schema_probe_thread";
 
 export const INDEX_DATABASE = "codegraph.db";
 export const OVERLAY_DATABASE = /^overlay-[a-f0-9]{64}\.db$/;
@@ -149,29 +149,8 @@ async function default_directory(root: string) {
 	return DEFAULT_DIR;
 }
 
-const exec_file = promisify(execFile);
-const SCHEMA_PROBE_SCRIPT = `
-const { join } = require("node:path");
-${LEGACY_INDEX_LOCK_SCRIPT}
-const [extension, ...directories] = process.argv.slice(1);
-const selected = directories.find((directory) => {
-	const db = join(directory, ${JSON.stringify(INDEX_DATABASE)});
-	// SQLITE_NOTADB is a negative result. A busy or unverifiable index still
-	// takes precedence over an ancestor.
-	const unknown = (error) => error?.errcode !== 26;
-	try {
-		return with_legacy_database({ db, extension, mode: "ro" }, (connection) =>
-			Boolean(connection.prepare(${JSON.stringify(SCHEMA_SELECT)}).get()),
-			(_reason, error) => unknown(error));
-	} catch (error) {
-		return unknown(error);
-	}
-});
-process.stdout.write(JSON.stringify(selected ?? null));
-`;
-
-// Match the CLI's read-only schema check only when selecting between indexes or
-// acting on the lock ourselves. On Linux a subprocess isolates SQLite's global VFS.
+// The adapter checks schema when choosing between candidates or acting on a
+// lock itself. Its Linux probe takes a .flock lease even in shared-config mode.
 async function initialized_directory(
 	directories: string[],
 	cwd: string,
@@ -185,14 +164,14 @@ async function initialized_directory(
 	try {
 		const cli = command ?? (await cli_command([], cwd, process.env, signal));
 		const sqlite = await cli_sqlite_runtime(cli, cwd, signal);
-		signal.throwIfAborted();
-		if (!sqlite) return directories[0];
-		const { stdout } = await exec_file(
-			sqlite.runtime,
-			["-e", SCHEMA_PROBE_SCRIPT, sqlite.extension, ...directories],
-			{ cwd, env: cli.env, signal, killSignal: "SIGKILL" },
+		const selected = await probe_schema_on_linux(
+			directories,
+			INDEX_DATABASE,
+			cwd,
+			cli.env,
+			signal,
+			sqlite,
 		);
-		const selected: unknown = JSON.parse(stdout);
 		return selected === null
 			? undefined
 			: (directories.find((directory) => directory === selected) ??

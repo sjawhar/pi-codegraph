@@ -227,7 +227,7 @@ export async function run_with_shared_index(
 		): Promise<RunnerResult> {
 			if ("exit_code" in status) return status;
 			if (status.mode !== "shared") {
-				const result = await run(args, cwd, signal);
+				const result = await run(args, cwd, signal, { command });
 				const refreshed = refusal_in(result) ? await recheck() : undefined;
 				return refreshed ? execute(refreshed, true) : result;
 			}

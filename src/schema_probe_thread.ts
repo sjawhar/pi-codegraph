@@ -1,7 +1,54 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
+import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 
 export const SCHEMA_SELECT =
 	"SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'";
+
+const exec_file = promisify(execFile);
+const SCHEMA_PROBE_SCRIPT = `
+const { join } = require("node:path");
+${LEGACY_INDEX_LOCK_SCRIPT}
+const [extension, database, ...directories] = process.argv.slice(1);
+const selected = directories.find((directory) => {
+	const db = join(directory, database);
+	// SQLITE_NOTADB is a negative result. A busy or unverifiable index still
+	// takes precedence over an ancestor.
+	const unknown = (error) => error?.errcode !== 26;
+	try {
+		return with_legacy_database({ db, extension, mode: "ro" }, (connection) =>
+			Boolean(connection.prepare(${JSON.stringify(SCHEMA_SELECT)}).get()),
+			(_reason, error) => unknown(error));
+	} catch (error) {
+		return unknown(error);
+	}
+});
+process.stdout.write(JSON.stringify(selected ?? null));
+`;
+
+export async function probe_schema_on_linux(
+	directories: string[],
+	database_name: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+	sqlite?: { runtime: string; extension: string },
+): Promise<unknown> {
+	const run = (runtime: string, extension: string) =>
+		exec_file(
+			runtime,
+			["-e", SCHEMA_PROBE_SCRIPT, extension, database_name, ...directories],
+			{ cwd, env, signal, killSignal: "SIGKILL" },
+		);
+	const { stdout } = sqlite
+		? await run(sqlite.runtime, sqlite.extension).catch(() => {
+				signal.throwIfAborted();
+				return run("node", "");
+			})
+		: await run("node", "");
+	return JSON.parse(stdout);
+}
 
 export function probe_schema_in_thread(
 	directories: readonly string[],

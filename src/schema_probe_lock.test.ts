@@ -15,6 +15,7 @@ import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { install_test_cli } from "../test/guarded_cli_fixture";
+import { cli_command } from "./cli_command";
 import { prepare_index_target } from "./index_target";
 import { run_codegraph } from "./run";
 
@@ -27,17 +28,41 @@ afterEach(() => {
 	}
 });
 
-function fake_cli(script: string): string {
+function fake_cli(script: string, guarded = true): string {
 	const dir = mkdtempSync(join(tmpdir(), "codegraph-contention-"));
 	fixture = dir;
 	vi.stubEnv("CODEGRAPH_DIR", undefined);
+	vi.stubEnv("CODEGRAPH_SHARED_CONFIG", undefined);
 	vi.stubEnv("TMPDIR", dir);
-	const launcher = install_test_cli(join(dir, "bundle"), script);
+	const launcher = install_test_cli(join(dir, "bundle"), script, guarded);
 	vi.stubEnv(
 		"PATH",
 		`${dirname(launcher)}${delimiter}${process.env.PATH ?? ""}`,
 	);
 	return dir;
+}
+
+function mise_shim(dir: string) {
+	const shims = join(dir, "shims");
+	mkdirSync(shims);
+	const mise = join(dir, "mise");
+	writeFileSync(
+		mise,
+		`#!${process.execPath}
+const fs = require("node:fs");
+if (process.argv[2] !== "which" || process.argv[3] !== "codegraph") process.exit(43);
+const path = fs.readFileSync("selected-cli", "utf8");
+if (path.length === 0) process.exit(44);
+console.log(path);
+`,
+		{ mode: 0o700 },
+	);
+	const shim = join(shims, "codegraph");
+	symlinkSync(mise, shim);
+	vi.stubEnv("PATH", `${shims}${delimiter}${process.env.PATH ?? ""}`);
+	const selection = join(dir, "selected-cli");
+	writeFileSync(selection, join(dir, "bundle", "bin", "codegraph"));
+	return { shim, selection };
 }
 
 function fixture_db(path: string, schema = "nodes") {
@@ -89,11 +114,30 @@ describe.skipIf(process.platform !== "linux")(
 			{ database: "symlink target", symlink: true, lock: "index directory" },
 			{ database: "regular file", symlink: false, lock: "database inode" },
 			{ database: "symlink target", symlink: true, lock: "database inode" },
+			{
+				database: "stock index",
+				symlink: false,
+				lock: "index directory",
+				guarded: false,
+			},
+			{
+				database: "stock index",
+				symlink: false,
+				lock: "sidecar",
+				guarded: false,
+			},
+			{
+				database: "stock index",
+				symlink: false,
+				lock: "database inode",
+				guarded: false,
+			},
 		])("given retirement holds only the $lock of a nested database at its $database: should leave its schema unknown until the lock is released", async ({
 			symlink,
 			lock,
+			guarded,
 		}) => {
-			const dir = fake_cli(CLI);
+			const dir = fake_cli(CLI, guarded);
 			const nested = join(dir, "nested");
 			const inner_index = join(nested, ".codegraph");
 			const outer_index = join(dir, ".codegraph");
@@ -146,6 +190,89 @@ describe.skipIf(process.platform !== "linux")(
 			expect(result.stdout_head).toMatch(/removed stale lock/i);
 			expect(existsSync(lock)).toBe(false);
 			expect(existsSync(join(dir, "raw-unlock-started"))).toBe(false);
+		});
+
+		test.each([
+			{ extension: "missing" },
+			{ extension: "unloadable" },
+		])("given a $extension guarded extension and a schemaless child: should clear the initialized parent lock", async ({
+			extension,
+		}) => {
+			const dir = fake_cli(CLI, false);
+			if (extension === "unloadable") {
+				writeFileSync(
+					join(dir, "bundle", "lib", "dist", "db", "codegraph-fts-scorer.so"),
+					"not a loadable extension",
+				);
+			}
+			const nested = join(dir, "nested");
+			mkdirSync(join(nested, ".codegraph"), { recursive: true });
+			fixture_db(join(nested, ".codegraph", "codegraph.db"), "other");
+			mkdirSync(join(dir, ".codegraph"));
+			fixture_db(join(dir, ".codegraph", "codegraph.db"));
+			const lock = join(dir, ".codegraph", "codegraph.lock");
+			writeFileSync(lock, "2147483647");
+			utimesSync(lock, 1, 1);
+			const result = await run_codegraph(["unlock", nested], dir);
+			expect({
+				exit: result.exit_code,
+				message: result.stdout_head,
+				lock_exists: existsSync(lock),
+			}).toEqual({
+				exit: 0,
+				message: expect.stringMatching(/removed stale lock/i),
+				lock_exists: false,
+			});
+		});
+
+		test("given a mise shim: should probe with the installed CLI and resolve its path afresh", async () => {
+			const dir = fake_cli(CLI);
+			const bundle = join(dir, "bundle", "bin", "codegraph");
+			const second = install_test_cli(join(dir, "second"), "");
+			const { shim, selection } = mise_shim(dir);
+			const nested = join(dir, "nested");
+			const inner_index = join(nested, ".codegraph");
+			const outer_index = join(dir, ".codegraph");
+			mkdirSync(inner_index, { recursive: true });
+			mkdirSync(outer_index);
+			fixture_db(join(inner_index, "codegraph.db"), "other");
+			fixture_db(join(outer_index, "codegraph.db"));
+			const signal = new AbortController().signal;
+			expect(
+				(await prepare_index_target(["unlock", nested], dir, signal)).directory,
+			).toBe(outer_index);
+			expect(
+				(await cli_command([], dir, process.env, signal)).resolved_path,
+			).toBe(bundle);
+			writeFileSync(selection, second);
+			expect(
+				(await cli_command([], dir, process.env, signal)).resolved_path,
+			).toBe(second);
+			writeFileSync(selection, "");
+			expect((await cli_command([], dir, process.env, signal)).executable).toBe(
+				shim,
+			);
+		});
+
+		test("given mise changes the selected tool after a stock readiness check: should run the action with the CLI that answered the check", async () => {
+			const dir = fake_cli(`
+if (process.argv[2] === "status") {
+  require("node:fs").renameSync("next-cli", "selected-cli");
+  console.log(JSON.stringify({ initialized: true }));
+} else console.log("answer from the original CLI");
+`);
+			const alternate = install_test_cli(
+				join(dir, "alternate"),
+				'console.log("answer from the alternate CLI");',
+			);
+			mise_shim(dir);
+			writeFileSync(join(dir, "next-cli"), alternate);
+			vi.stubEnv("CODEGRAPH_SHARED_CONFIG", join(dir, "shared.json"));
+			const result = await run_codegraph(
+				["query", "symbol", "--path", dir],
+				dir,
+			);
+			expect(result.stdout_head.trim()).toBe("answer from the original CLI");
 		});
 	},
 );

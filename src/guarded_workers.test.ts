@@ -1,9 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
+	closeSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
@@ -19,6 +21,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { install_test_cli } from "../test/guarded_cli_fixture";
+import { GENERATION, OVERLAY, setup } from "../test/shared_index_fixture";
 import { prepare_index_target } from "./index_target";
 import { WAL_FLOOR_BYTES, WAL_FLUSH_SCRIPT } from "./wal_flush";
 
@@ -31,9 +34,14 @@ afterEach(() => {
 type Worker = "flush" | "probe";
 const WORKERS = ["flush", "probe"] as const;
 
-function make_db(path: string, worker: Worker, schema = "other") {
+function make_db(
+	path: string,
+	worker: Worker,
+	schema = "other",
+	wal = worker === "flush",
+) {
 	mkdirSync(dirname(path), { recursive: true });
-	if (worker === "flush") {
+	if (wal) {
 		const writer = spawnSync(
 			process.execPath,
 			[
@@ -41,10 +49,11 @@ function make_db(path: string, worker: Worker, schema = "other") {
 				`
 const db = new (require("node:sqlite").DatabaseSync)(process.argv[1]);
 db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
-db.exec("CREATE TABLE other (data BLOB); INSERT INTO other VALUES (zeroblob(5000000))");
+db.exec("CREATE TABLE " + process.argv[2] + " (data BLOB); INSERT INTO " + process.argv[2] + " VALUES (zeroblob(5000000))");
 process.kill(process.pid, "SIGKILL");
 `,
 				path,
+				schema,
 			],
 			{ encoding: "utf8" },
 		);
@@ -56,19 +65,21 @@ process.kill(process.pid, "SIGKILL");
 	}
 }
 
-function fixture(worker: Worker, guarded = true) {
+function fixture(worker: Worker, guarded = true, checkout?: string) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi codegraph-vfs-")));
 	scratch = dir;
 	vi.stubEnv("CODEGRAPH_DIR", undefined);
 	const launcher = install_test_cli(join(dir, "bundle"), "", guarded);
 	vi.stubEnv("PATH", `${dirname(launcher)}:${process.env.PATH ?? ""}`);
-	const nested = join(dir, "nested");
+	const nested = checkout ?? join(dir, "nested");
 	const index = join(nested, ".codegraph");
 	const outer = join(dir, ".codegraph");
 	const db = join(index, "codegraph.db");
 	const log = join(dir, "flush.jsonl");
-	make_db(db, worker);
-	if (worker === "probe") make_db(join(outer, "codegraph.db"), worker, "nodes");
+	make_db(db, worker, "other", checkout !== undefined || worker === "flush");
+	const parent = checkout ? join(dirname(checkout), ".codegraph") : outer;
+	if (worker === "probe")
+		make_db(join(parent, "codegraph.db"), worker, "nodes");
 	const { dev, ino } = statSync(db, { bigint: true });
 	const abort = new AbortController();
 	const start = async (prelude = ""): Promise<unknown> => {
@@ -103,7 +114,14 @@ function fixture(worker: Worker, guarded = true) {
 		expect(code).toBe(0);
 		return JSON.parse(readFileSync(log, "utf8").trim());
 	};
-	const barrier = (phase: "BEFORE_OPEN" | "AFTER_OPEN") => {
+	const barrier = (
+		phase:
+			| "BEFORE_OPEN"
+			| "CONSTRUCTED"
+			| "AFTER_OPEN"
+			| "BEFORE_PROVENANCE"
+			| "AFTER_WAL_OPEN",
+	) => {
 		const path = join(dir, phase);
 		vi.stubEnv(`PI_CODEGRAPH_TEST_${phase}`, path);
 		return {
@@ -127,7 +145,7 @@ function fixture(worker: Worker, guarded = true) {
 			release: () => writeFileSync(`${path}.release`, ""),
 		};
 	};
-	return { dir, index, outer, db, abort, start, barrier, dev, ino };
+	return { dir, index, outer: parent, db, abort, start, barrier, dev, ino };
 }
 
 function take_exclusive(path: string) {
@@ -136,6 +154,25 @@ function take_exclusive(path: string) {
 	});
 	expect([0, 75], result.stderr).toContain(result.status);
 	return result.status === 0;
+}
+
+function take_retirement_locks(directory: string, db: string) {
+	const held: number[] = [];
+	try {
+		for (const path of [directory, `${db}.flock`, db]) {
+			const fd = openSync(path, "r");
+			held.push(fd);
+			const result = spawnSync("flock", ["-xn", "-E", "75", "3"], {
+				stdio: ["ignore", "ignore", "pipe", fd],
+				encoding: "utf8",
+			});
+			expect([0, 75], result.stderr).toContain(result.status);
+			if (result.status === 75) return false;
+		}
+		return true;
+	} finally {
+		for (const fd of held.reverse()) closeSync(fd);
+	}
 }
 
 function database_descriptors(pid: number, dev: bigint, ino: bigint) {
@@ -162,37 +199,64 @@ describe.skipIf(process.platform !== "linux")("legacy SQLite workers", () => {
 	test.each(
 		WORKERS,
 	)("given the %s is paused after open: should hold the retirement locks until SQLite closes", async (worker) => {
-		const ws = fixture(worker);
-		const paths =
-			worker === "flush"
-				? [ws.index, `${ws.db}.mutation`, `${ws.db}.flock`, ws.db]
-				: [ws.index, `${ws.db}.flock`, ws.db];
+		const shared = setup();
+		mkdirSync(join(shared.root, ".git"));
+		const ws = fixture(worker, true, shared.root);
+		const paths = [ws.index, `${ws.db}.flock`, ws.db];
+		if (worker === "flush") paths.push(`${ws.db}.mutation`);
 		for (const path of paths) expect(take_exclusive(path)).toBe(true);
-		if (worker === "flush") {
-			// Leave mutation-sidecar creation to the worker.
-			unlinkSync(`${ws.db}.mutation`);
-			expect(wal_size(ws.db)).toBeGreaterThan(WAL_FLOOR_BYTES);
-		}
-		const barrier = ws.barrier("AFTER_OPEN");
+		expect(take_retirement_locks(ws.index, ws.db)).toBe(true);
+		if (worker === "flush") unlinkSync(`${ws.db}.mutation`);
+		expect(wal_size(ws.db)).toBeGreaterThan(WAL_FLOOR_BYTES);
+		const files = [ws.db, `${ws.db}-wal`, `${ws.db}-shm`];
+		const identities = () =>
+			files.map((file) => {
+				const { dev, ino } = statSync(file, { bigint: true });
+				return { dev, ino };
+			});
+		const original = identities();
+		const status = () => {
+			const run = spawnSync(shared.cli, ["status", shared.root, "--json"], {
+				encoding: "utf8",
+			});
+			expect(run.status, run.stderr).toBe(0);
+			return JSON.parse(run.stdout);
+		};
+		expect(status()).toMatchObject({ initialized: false });
+		const barrier = ws.barrier("AFTER_WAL_OPEN");
 		const done = ws.start();
 		let held: boolean[];
-		let descriptors: number;
+		let descriptors: number[];
+		let retirement: boolean;
 		try {
 			const pid = await barrier.reached(done);
 			if (!pid)
 				throw new Error(
 					`Exited before opening SQLite: ${JSON.stringify(await done)}`,
 				);
-			descriptors = database_descriptors(pid, ws.dev, ws.ino);
+			make_db(join(ws.index, OVERLAY), "probe", "nodes");
+			shared.shared("ready", GENERATION);
+			expect(status()).toMatchObject({
+				mode: "shared",
+				state: "ready",
+				initialized: true,
+			});
+			retirement = take_retirement_locks(ws.index, ws.db);
+			expect(identities()).toEqual(original);
+			descriptors = original.map(({ dev, ino }) =>
+				database_descriptors(pid, dev, ino),
+			);
 			held = paths.map(take_exclusive);
 		} finally {
 			barrier.release();
 		}
 		const result = await done;
-		expect({ held, descriptors }).toEqual({
+		expect({ retirement, held, descriptors }).toEqual({
+			retirement: false,
 			held: paths.map(() => false),
-			descriptors: 1,
+			descriptors: [1, 1, 1],
 		});
+		expect(take_retirement_locks(ws.index, ws.db)).toBe(true);
 		expect(paths.map(take_exclusive)).toEqual(paths.map(() => true));
 		if (worker === "flush") {
 			expect(result).toMatchObject({
@@ -226,36 +290,89 @@ describe.skipIf(process.platform !== "linux")("legacy SQLite workers", () => {
 	}, 45000);
 
 	test.each(
-		WORKERS,
-	)("given the index directory is swapped during the %s open then restored: should refuse the swap", async (worker) => {
+		WORKERS.flatMap((worker) => [
+			{ worker, swap: "directory" },
+			{ worker, swap: "inode" },
+		]),
+	)("given a database $swap swap before the $worker constructor: should never open the replacement", async ({
+		worker,
+		swap,
+	}) => {
 		const ws = fixture(worker);
+		const slot = swap === "directory" ? ws.index : ws.db;
 		const replacement = join(ws.dir, "replacement");
 		const parked = join(ws.dir, "parked");
-		make_db(join(replacement, "codegraph.db"), "probe");
+		const replacement_db =
+			swap === "directory" ? join(replacement, "codegraph.db") : replacement;
+		make_db(replacement_db, "probe");
+		const { dev, ino } = statSync(replacement_db, { bigint: true });
 		const before = ws.barrier("BEFORE_OPEN");
-		const after = ws.barrier("AFTER_OPEN");
+		const constructed = ws.barrier("CONSTRUCTED");
 		const done = ws.start();
-		let found_replacement = 0;
 		try {
 			expect(await before.reached(done)).toBeGreaterThan(0);
-			renameSync(ws.index, parked);
-			renameSync(replacement, ws.index);
-			before.release();
-			const pid = await after.reached(done);
-			if (pid) {
-				const { dev, ino } = statSync(ws.db, { bigint: true });
-				found_replacement = database_descriptors(pid, dev, ino);
+			renameSync(slot, parked);
+			renameSync(replacement, slot);
+			try {
+				before.release();
+				const pid = await constructed.reached(done);
+				if (!pid) throw new Error("SQLite constructor was not observed");
+				expect(database_descriptors(pid, ws.dev, ws.ino)).toBe(
+					swap === "directory" ? 1 : 0,
+				);
+				expect(database_descriptors(pid, dev, ino)).toBe(0);
+			} finally {
+				constructed.release();
+				await done;
+				renameSync(slot, replacement);
+				renameSync(parked, slot);
 			}
-			renameSync(ws.index, replacement);
-			renameSync(parked, ws.index);
 		} finally {
 			before.release();
-			after.release();
+			constructed.release();
 		}
-		expect({ result: await done, found_replacement }).toEqual({
-			result: unknown_result(worker, ws.index),
-			found_replacement: 0,
-		});
+		expect(await done).toEqual(unknown_result(worker, ws.index));
+	}, 45000);
+
+	test("given the path changes after the JavaScript checks: should refuse the moved SQLite connection", async () => {
+		const ws = fixture("probe");
+		const replacement = join(ws.dir, "replacement.db");
+		make_db(replacement, "probe", "nodes");
+		const provenance = ws.barrier("BEFORE_PROVENANCE");
+		const done = ws.start();
+		try {
+			expect(await provenance.reached(done)).toBeGreaterThan(0);
+			renameSync(replacement, ws.db);
+		} finally {
+			provenance.release();
+		}
+		expect(await done).toBe(ws.index);
+	}, 45000);
+
+	test("given the stock probe opens a swapped file before its name is restored: should refuse that connection", async () => {
+		const ws = fixture("probe", false);
+		const parked = join(ws.dir, "parked.db");
+		const replacement = join(ws.dir, "replacement.db");
+		make_db(replacement, "probe");
+		const { dev, ino } = statSync(replacement, { bigint: true });
+		const before = ws.barrier("BEFORE_OPEN");
+		const constructed = ws.barrier("CONSTRUCTED");
+		const done = ws.start();
+		try {
+			expect(await before.reached(done)).toBeGreaterThan(0);
+			renameSync(ws.db, parked);
+			renameSync(replacement, ws.db);
+			before.release();
+			const pid = await constructed.reached(done);
+			if (!pid) throw new Error("Stock SQLite constructor was not observed");
+			expect(database_descriptors(pid, dev, ino)).toBe(1);
+			renameSync(ws.db, replacement);
+			renameSync(parked, ws.db);
+		} finally {
+			before.release();
+			constructed.release();
+		}
+		expect(await done).toBe(ws.index);
 	}, 45000);
 
 	test("given an uninit-style detach before the flush opens SQLite: should leave the recreated slot empty", async () => {
@@ -294,20 +411,13 @@ describe.skipIf(process.platform !== "linux")("legacy SQLite workers", () => {
 		expect(wal_size(ws.db)).toBe(wal_before);
 	}, 15000);
 
-	test.each(
-		WORKERS,
-	)("given the CLI extension is missing: should leave the legacy database untouched by the %s", async (worker) => {
-		const ws = fixture(worker, false);
+	test("given the CLI extension is missing: should skip the legacy checkpoint", async () => {
+		const ws = fixture("flush", false);
 		const wal_before = wal_size(ws.db);
-		const result = await ws.start();
-		expect(result).toEqual(
-			worker === "flush"
-				? expect.objectContaining({
-						flush: "skipped",
-						why: expect.stringMatching(/verify.*lock/i),
-					})
-				: ws.index,
-		);
+		expect(await ws.start()).toMatchObject({
+			flush: "skipped",
+			why: expect.stringMatching(/verify.*lock/i),
+		});
 		expect(wal_size(ws.db)).toBe(wal_before);
 		expect(existsSync(`${ws.db}.flock`)).toBe(false);
 	}, 15000);
