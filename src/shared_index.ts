@@ -17,6 +17,8 @@ const PREPARE_STATES = [
 	"base-withdrawn",
 ];
 const WRITE_ACTIONS = ["init", "index", "sync"];
+// init has no quiet option. run_cli removes -q and --quiet before it starts the
+// CLI, and returns no output when the quiet write succeeds.
 const INIT_FLAGS = ["-f", "--force", "-v", "--verbose", "-q", "--quiet"];
 
 type Status = { mode: "stock" } | { mode: "shared"; state: string };
@@ -57,7 +59,9 @@ function read_status(
 	if (!data) return undefined;
 	const initialized =
 		"initialized" in data && typeof data.initialized === "boolean";
-	if (!("mode" in data)) return initialized ? { mode: "stock" } : undefined;
+	// The CLI reports an unlisted checkout with unknown legacy state as local.
+	if (!("mode" in data) || data.mode === "local")
+		return initialized ? { mode: "stock" } : undefined;
 	if (
 		!initialized ||
 		data.mode !== "shared" ||
