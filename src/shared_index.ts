@@ -21,7 +21,12 @@ const WRITE_ACTIONS = ["init", "index", "sync"];
 // CLI, and returns no output when the quiet write succeeds.
 const INIT_FLAGS = ["-f", "--force", "-v", "--verbose", "-q", "--quiet"];
 
-type Status = { mode: "stock" } | { mode: "shared"; state: string };
+// A stock status shows no shared support. A local status is an unlisted
+// checkout whose legacy index state only the CLI can decide.
+type Status =
+	| { mode: "stock" }
+	| { mode: "local" }
+	| { mode: "shared"; state: string };
 type CachedStatus = { key: string; expires: number; status?: Status };
 type Refusal = "base-missing" | "disk-low" | "base-withdrawn";
 
@@ -59,9 +64,9 @@ function read_status(
 	if (!data) return undefined;
 	const initialized =
 		"initialized" in data && typeof data.initialized === "boolean";
+	if (!("mode" in data)) return initialized ? { mode: "stock" } : undefined;
 	// The CLI reports an unlisted checkout with unknown legacy state as local.
-	if (!("mode" in data) || data.mode === "local")
-		return initialized ? { mode: "stock" } : undefined;
+	if (data.mode === "local") return initialized ? { mode: "local" } : undefined;
 	if (
 		!initialized ||
 		data.mode !== "shared" ||
@@ -197,12 +202,35 @@ export async function run_with_shared_index(
 			return status;
 		}
 
+		// A shared refusal, including one from a checkout listed after its status
+		// was cached. The CLI checks the source list before each command.
+		function refusal_in(result: RunnerResult) {
+			if (result.exit_code === 0 && action !== "status") return undefined;
+			const state = refusal_from(result);
+			const overlay_lost =
+				result.exit_code !== 0 && /\bnot-initialized:/.test(result.stderr);
+			return state || overlay_lost ? { state } : undefined;
+		}
+
+		async function recheck() {
+			readiness.delete(physical_root);
+			const refreshed = await probe(false);
+			signal?.throwIfAborted();
+			return "mode" in refreshed && refreshed.mode === "shared"
+				? refreshed
+				: undefined;
+		}
+
 		async function execute(
 			status: Status | RunnerResult,
 			retried = false,
 		): Promise<RunnerResult> {
 			if ("exit_code" in status) return status;
-			if (status.mode === "stock") return run(args, cwd, signal);
+			if (status.mode !== "shared") {
+				const result = await run(args, cwd, signal);
+				const refreshed = refusal_in(result) ? await recheck() : undefined;
+				return refreshed ? execute(refreshed, true) : result;
+			}
 			const write_action = WRITE_ACTIONS.includes(action);
 			const needs_base = PREPARE_STATES.includes(status.state);
 			if (needs_base) {
@@ -261,19 +289,14 @@ export async function run_with_shared_index(
 			}
 
 			const result = await run(args, cwd, signal, exact);
-			if (result.exit_code === 0 && action !== "status") return result;
-			const state = refusal_from(result);
-			const overlay_lost =
-				result.exit_code !== 0 && /\bnot-initialized:/.test(result.stderr);
-			if (!state && !overlay_lost) return result;
+			const refusal = refusal_in(result);
+			if (!refusal) return result;
 			readiness.delete(physical_root);
 			if (!retried && !needs_base) {
-				const refreshed = await probe(false);
-				signal?.throwIfAborted();
-				if ("mode" in refreshed && refreshed.mode === "shared")
-					return execute(refreshed, true);
+				const refreshed = await recheck();
+				if (refreshed) return execute(refreshed, true);
 			}
-			return state ? guidance(state) : result;
+			return refusal.state ? guidance(refusal.state) : result;
 		}
 
 		const status = await probe(true);
