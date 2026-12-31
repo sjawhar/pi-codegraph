@@ -1,25 +1,19 @@
 /** Streams CodeGraph output to a temp file and keeps a bounded head in memory. */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { dirname } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BuildGate, enter_build_gate } from "./build_gate";
 import { type CliCommand, cli_command } from "./cli_command";
 import {
 	busy_message,
-	describe_holder,
 	type HolderObservation,
 	LOCK_WAIT_MS,
 	NATIVE_LOCK_REFUSAL,
 	observe_holder,
 	POLL_MS,
 	read_holder,
-	reused_lock_pid,
-	try_unlock,
 } from "./index_lock";
 import {
 	type IndexAlias,
@@ -36,6 +30,13 @@ import {
 	signal_descendants,
 } from "./process_tree";
 import { project_dir, project_dir_changed } from "./project_dir";
+import { index_lock_answer, native_lock_message } from "./run_index_lock";
+import {
+	append_bounded,
+	MAX_HEAD_BYTES,
+	output_text,
+	temp_output_path,
+} from "./run_output";
 import { run_with_shared_index } from "./shared_index";
 import {
 	type FlushTarget,
@@ -71,15 +72,6 @@ export type RunCli = (
 const READ_DEADLINE_MS = 10 * 60_000;
 const INDEX_DEADLINE_MS = 30 * 60_000;
 const STOP_GRACE_MS = 15_000;
-
-/**
- * Maximum in-memory head bytes (~3x SDK truncation limit of 50KB).
- * The full output is always captured to the temp file.
- */
-const MAX_HEAD_BYTES = 150_000;
-
-/** Bytes of randomness for temp-file name uniqueness. */
-const RANDOM_BYTES_LENGTH = 4;
 
 /**
  * Runs one tool action, including shared base preparation when needed.
@@ -281,37 +273,12 @@ const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 				return;
 			}
 			if (directory && (write_action || action === "unlock")) {
-				const until = performance.now() + LOCK_WAIT_MS;
-				let previous: HolderObservation | undefined;
-				while (!background.signal.aborted) {
-					const unlock =
-						action === "unlock"
-							? await try_unlock(directory, background.signal)
-							: undefined;
-					if (unlock && "message" in unlock) {
-						finish({
-							stdout_head: unlock.message,
-							stderr: "",
-							exit_code: 0,
-							temp_file_path: "",
-						});
-						return;
-					}
-					const holder = unlock?.holder ?? (await read_holder(directory));
-					if (!holder) break;
-					if (
-						!previous ||
-						previous.holder.pid !== holder.pid ||
-						previous.holder.since !== holder.since
-					) {
-						previous = observe_holder(holder);
-					}
-					if (performance.now() >= until) {
-						finish(failed(busy_message(holder, previous.action)));
-						return;
-					}
-					await wait(POLL_MS, undefined, { signal: background.signal });
-				}
+				const answer = await index_lock_answer(
+					action,
+					directory,
+					background.signal,
+				);
+				if (answer) return finish(answer);
 			}
 			if (background.signal.aborted) return;
 			// Every init queues for the lock, an init of a project that has an
@@ -381,10 +348,7 @@ const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 			if (background.signal.aborted) return;
 			const changed = project_dir_changed(action, project, cli_dir);
 			if (changed) return finish(failed(changed));
-			const temp_file_path = join(
-				tmpdir(),
-				`codegraph-${action}-${Date.now()}-${randomBytes(RANDOM_BYTES_LENGTH).toString("hex")}.txt`,
-			);
+			const temp_file_path = temp_output_path(action);
 			const output = createWriteStream(temp_file_path, { flags: "w" });
 			file_stream = output;
 			output.on("error", () => {
@@ -440,20 +404,9 @@ const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 					write_action &&
 					NATIVE_LOCK_REFUSAL.test(`${stderr}\n${stdout_head}`)
 				) {
-					const pid = /\bPID (\d+)\b/i.exec(`${stderr}\n${stdout_head}`)?.[1];
-					const describe = async () => {
-						const holder = directory
-							? await read_holder(directory, true)
-							: undefined;
-						if (holder) return describe_holder(holder);
-						if (directory && (await reused_lock_pid(directory)) !== undefined)
-							return "CodeGraph found a stale index lock. Run its unlock action, then retry.";
-						return busy_message(undefined, undefined, pid);
-					};
-					void Promise.race([
-						describe(),
-						wait(POLL_MS, busy_message(undefined, undefined, pid)),
-					]).then((message) => close({ ...failed(message), temp_file_path }));
+					void native_lock_message(directory, `${stderr}\n${stdout_head}`).then(
+						(message) => close({ ...failed(message), temp_file_path }),
+					);
 				} else if (quiet_write && code === 0) {
 					void close({
 						stdout_head: "",
@@ -516,33 +469,3 @@ const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 			},
 		);
 	});
-
-// Keep just the suffix that could begin an alias split across two stream chunks.
-function output_text(alias: IndexAlias | undefined) {
-	const decoder = new StringDecoder("utf8");
-	let prefix = "";
-	return (chunk?: Buffer): string => {
-		if (!alias) return chunk?.toString("utf8") ?? "";
-		const text = prefix + (chunk ? decoder.write(chunk) : decoder.end());
-		let keep = chunk ? Math.min(text.length, alias.temporary.length - 1) : 0;
-		while (keep > 0 && !text.endsWith(alias.temporary.slice(0, keep))) keep--;
-		const boundary = text.length - keep;
-		prefix = text.slice(boundary);
-		return text.slice(0, boundary).replaceAll(alias.temporary, alias.root);
-	};
-}
-
-/**
- * Appends `chunk` to `accum` without exceeding `max_bytes`.
- */
-const append_bounded = (
-	accum: string,
-	chunk: string,
-	max_bytes: number,
-): string => {
-	const combined = accum + chunk;
-	if (combined.length <= max_bytes) {
-		return combined;
-	}
-	return combined.slice(0, max_bytes);
-};
