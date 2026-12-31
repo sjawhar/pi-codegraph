@@ -20,6 +20,10 @@ import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+	guarded_extension,
+	install_test_cli,
+} from "../test/guarded_cli_fixture";
 import { prepare_index_target } from "./index_target";
 import { WAL_FLUSH_SCRIPT } from "./wal_flush";
 
@@ -90,6 +94,7 @@ const flush_argv = (ws: Workspace) => [
 	"0",
 	ws.log,
 	"0",
+	guarded_extension(),
 ];
 
 // SQLite removes the log when the last connection closes after a checkpoint.
@@ -332,6 +337,11 @@ describe.skipIf(process.platform !== "linux")("prepare_index_target()", () => {
 	const make_checkouts = (symlink = false) => {
 		const dir = make_fixture();
 		vi.stubEnv("CODEGRAPH_DIR", undefined);
+		const launcher = install_test_cli(join(dir, "bundle"), "");
+		vi.stubEnv(
+			"PATH",
+			`${dirname(launcher)}${delimiter}${process.env.PATH ?? ""}`,
+		);
 		const nested = join(dir, "nested");
 		const inner_index = join(nested, ".codegraph");
 		const outer_index = join(dir, ".codegraph");

@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { install_test_cli } from "../test/guarded_cli_fixture";
 import { prepare_index_target } from "./index_target";
 import { run_codegraph } from "./run";
 
@@ -31,10 +32,11 @@ function fake_cli(script: string): string {
 	fixture = dir;
 	vi.stubEnv("CODEGRAPH_DIR", undefined);
 	vi.stubEnv("TMPDIR", dir);
-	vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH ?? ""}`);
-	writeFileSync(join(dir, "codegraph"), `#!${process.execPath}\n${script}`, {
-		mode: 0o700,
-	});
+	const launcher = install_test_cli(join(dir, "bundle"), script);
+	vi.stubEnv(
+		"PATH",
+		`${dirname(launcher)}${delimiter}${process.env.PATH ?? ""}`,
+	);
 	return dir;
 }
 

@@ -159,6 +159,57 @@ export type CliCommand = {
 	readonly resolved_path: string;
 };
 
+export function guarded_sqlite_extension(entry: string) {
+	const bin = dirname(entry);
+	const dist = dirname(bin);
+	if (
+		basename(entry) === "codegraph.js" &&
+		basename(bin) === "bin" &&
+		basename(dist) === "dist"
+	) {
+		return join(dist, "db", "codegraph-fts-scorer.so");
+	}
+	return undefined;
+}
+
+async function has_node_shebang(entry: string) {
+	const file = await open(entry, "r");
+	try {
+		const prefix = Buffer.alloc(SHEBANG.length + 1);
+		const { bytesRead } = await file.read(prefix);
+		return prefix.subarray(0, bytesRead).toString("utf8") === `${SHEBANG}\n`;
+	} finally {
+		await file.close();
+	}
+}
+
+export async function cli_sqlite_runtime(
+	command: CliCommand,
+	cwd: string,
+	signal: AbortSignal,
+) {
+	const entry = command.resolved_path;
+	const extension = guarded_sqlite_extension(entry);
+	if (extension) {
+		// The official npm entry is already resolved to Node by cli_command.
+		if (command.args.find((arg) => !arg.startsWith("-")) === entry) {
+			return { runtime: command.executable, extension };
+		}
+		if (!(await has_node_shebang(entry))) return undefined;
+		const runtime = await executable("node", cwd, command.env, signal);
+		if (runtime) return { runtime, extension };
+	}
+	if (basename(entry) === "codegraph" && basename(dirname(entry)) === "bin") {
+		const bundle = dirname(dirname(entry));
+		const dist = join(bundle, "lib", "dist");
+		return {
+			runtime: join(bundle, "node"),
+			extension: join(dist, "db", "codegraph-fts-scorer.so"),
+		};
+	}
+	return undefined;
+}
+
 export async function cli_command(
 	args: readonly string[],
 	cwd: string,
@@ -192,16 +243,8 @@ export async function cli_command(
 			resolved_path,
 		};
 	}
-	if (!NPM_ENTRY.test(entry)) return on_path;
-	const file = await open(entry, "r");
-	try {
-		const prefix = Buffer.alloc(SHEBANG.length + 1);
-		const { bytesRead } = await file.read(prefix);
-		if (prefix.subarray(0, bytesRead).toString("utf8") !== `${SHEBANG}\n`)
-			return on_path;
-	} finally {
-		await file.close();
-	}
+	if (!NPM_ENTRY.test(entry) || !(await has_node_shebang(entry)))
+		return on_path;
 	const node = await executable("node", cwd, env, signal);
 	if (!node) return on_path;
 	// The official npm entry would otherwise fork synchronously to add this flag.

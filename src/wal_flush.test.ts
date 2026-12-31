@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
+import { guarded_extension } from "../test/guarded_cli_fixture";
 import {
 	find_flush_target,
 	WAL_FLOOR_BYTES,
@@ -108,6 +109,7 @@ const flush = (
 			String(floor),
 			target.log,
 			String(hold_wait_ms),
+			guarded_extension(),
 		],
 		{ stdio: "ignore" },
 	);
@@ -118,7 +120,9 @@ const start_holder = async (
 	action: string,
 	options: { readonly_db?: string; via_launcher?: boolean } = {},
 ): Promise<ChildProcess> => {
-	const script = join(dir, "codegraph");
+	const dist = join(dir, "dist");
+	const script = join(dist, "bin", "codegraph.js");
+	mkdirSync(dirname(script), { recursive: true });
 	const ready = join(dir, "holder-ready");
 	// Holds the database open, listed as a CodeGraph run of `action`, until killed. Two
 	// connections, as CodeGraph's worker threads each hold one.
@@ -341,6 +345,9 @@ describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
 			expect(await find_flush_target(holder.pid ?? -1)).toEqual({
 				runtime: realpathSync(process.execPath),
 				databases: [{ path: ws.db, dev: ws.dev, ino: ws.ino }],
+				...(name === "codegraph.db" && {
+					extension: join(ws.dir, "dist", "db", "codegraph-fts-scorer.so"),
+				}),
 			});
 		} finally {
 			holder.kill("SIGKILL");

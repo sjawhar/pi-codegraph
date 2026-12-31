@@ -9,9 +9,10 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { describe, expect, test, vi } from "vitest";
+import { install_test_cli } from "../test/guarded_cli_fixture";
 import { run_codegraph } from "./run";
 import { WAL_FLOOR_BYTES } from "./wal_flush";
 
@@ -70,10 +71,9 @@ setTimeout(() => process.exit(0), 3000);
 			mkdirSync(join(dir, ".codegraph"));
 			// A CLI that commits frames to the log with the automatic checkpoint off, then
 			// hangs with no SIGTERM handler, as CodeGraph's `index` does.
-			writeFileSync(
-				join(dir, "codegraph"),
-				`#!${process.execPath}
-const { DatabaseSync } = require("node:sqlite");
+			const launcher = install_test_cli(
+				join(dir, "bundle"),
+				`const { DatabaseSync } = require("node:sqlite");
 const { randomBytes } = require("node:crypto");
 const db = new DatabaseSync(${JSON.stringify(db)});
 db.exec("PRAGMA journal_mode=WAL");
@@ -86,9 +86,11 @@ db.exec("COMMIT");
 require("node:fs").writeFileSync(${JSON.stringify(ready)}, "");
 setInterval(() => {}, 60_000);
 `,
-				{ mode: 0o700 },
 			);
-			vi.stubEnv("PATH", `${dir}${delimiter}${process.env.PATH ?? ""}`);
+			vi.stubEnv(
+				"PATH",
+				`${dirname(launcher)}${delimiter}${process.env.PATH ?? ""}`,
+			);
 			vi.stubEnv("TMPDIR", dir);
 			vi.stubEnv("XDG_STATE_HOME", join(dir, "state"));
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

@@ -9,92 +9,143 @@ export const POLL_MS = 150;
 const EMPTY_LOCK_GRACE_MS = 10_000;
 const PID_REUSE_TOLERANCE_MS = 5000;
 
-/**
- * Linux retirement lock used by the WAL and schema-probe workers.
- * `with_legacy_index_lock(db, use, on_unavailable)` takes shared `flock`s on
- * the canonical index directory, the sidecar and the database inode, in that
- * order, and checks after each lock that every path still names the held
- * entry. `use(filename, changed)` opens SQLite on the canonical filename and
- * calls `changed()` once SQLite has opened it, before the first read. A busy
- * lock, a retirement marker or a changed entry calls `on_unavailable(why)`.
- */
-export const LEGACY_INDEX_LOCK_SCRIPT = `
-const with_legacy_index_lock = (db, use, on_unavailable) => {
-	if (process.platform !== "linux") return use(db, () => undefined);
+// Run only in the SQLite subprocesses. Registering the guarded VFS changes
+// the default VFS and Unix VFS system calls for the whole process.
+export const LEGACY_INDEX_LOCK_SCRIPT = String.raw`
+const legacy_test_path = (name) =>
+	process.env.VITEST === "true" ? process.env["PI_CODEGRAPH_TEST_" + name] : undefined;
+const legacy_test_barrier = (phase) => {
+	const ready = legacy_test_path(phase);
+	if (!ready) return;
 	const fs = require("node:fs");
-	const { dirname } = require("node:path");
+	fs.writeFileSync(ready + ".tmp", String(process.pid));
+	fs.renameSync(ready + ".tmp", ready);
+	const delay = new Int32Array(new SharedArrayBuffer(4));
+	const deadline = Date.now() + 30000;
+	while (!fs.existsSync(ready + ".release")) {
+		if (Date.now() >= deadline) throw new Error("SQLite worker test barrier timed out: " + phase);
+		Atomics.wait(delay, 0, 0, 5);
+	}
+};
+
+let legacy_sqlite;
+const provenance_entry = "sqlite3_codegraph_provenance_init";
+const load_legacy_sqlite = (extension) => {
+	if (legacy_sqlite) return legacy_sqlite;
+	if (!extension) throw new Error("the CodeGraph SQLite extension could not be located");
+	const { DatabaseSync } = require("node:sqlite");
+	const bootstrap = new DatabaseSync(":memory:", { allowExtension: true });
+	try {
+		bootstrap.loadExtension(extension, "sqlite3_codegraph_guarded_vfs_init");
+		// Check that both entry points are available before opening the index.
+		bootstrap.loadExtension(extension, provenance_entry);
+	} finally {
+		bootstrap.close();
+	}
+	legacy_sqlite = DatabaseSync;
+	return legacy_sqlite;
+};
+
+const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavailable) => {
+	if (process.platform !== "linux") return on_unavailable("Cannot verify the SQLite retirement lock outside Linux");
+	const fs = require("node:fs");
+	const { basename, dirname } = require("node:path");
 	const { spawnSync } = require("node:child_process");
+	const { pathToFileURL } = require("node:url");
 	const { O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants;
-	const CHANGED = ["ENOENT", "ENOTDIR", "ELOOP"];
-	const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
-	const entry = (name) => {
-		try {
-			return fs.lstatSync(name, { bigint: true });
-		} catch (error) {
-			if (error.code === "ENOENT") return undefined;
-			throw error;
-		}
-	};
+	const same = (a, b) => b && a.dev === b.dev && a.ino === b.ino;
+	const entry = (name) => fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
 	const held = [];
-	let filename;
-	// Fresh lookups against the live descriptors: why the open is refused, or undefined.
-	const check = () => {
-		for (const { name, st, selected } of held) {
-			const now = entry(name);
-			if (!now || !same(now, st) || (selected && !same(st, selected))) return name + " changed while it was locked";
-			if (name === filename && now.nlink !== 1n) return filename + " has another link";
-		}
-		if (entry("/proc/self/fd/" + held[0].fd + "/codegraph.db.retirement")) return "a retirement of the database is pending";
-		if (fs.realpathSync(db) !== filename) return db + " names another file now";
-		return undefined;
-	};
-	const refused = (error) => {
-		if (!CHANGED.includes(error && error.code)) throw error;
-		return (error.path || db) + " is missing or replaced";
-	};
-	const lock = (name, flags, kind, selected) => {
-		// A substituted FIFO must not block before the file type check.
-		const fd = fs.openSync(name, flags, 0o600);
-		const st = fs.fstatSync(fd, { bigint: true });
-		held.push({ name, fd, st, selected });
-		if (!st[kind]()) return "Unsafe index lock: " + name;
-		// flock locks the inherited open file description. Our descriptor
-		// keeps the lock held until the SQLite connection closes.
+	const lock = (name, flags, kind) => {
+		// O_NONBLOCK prevents a replaced sidecar FIFO from blocking the open.
+		const fd = fs.openSync(name, flags, 0o666);
+		const file = { name, fd };
+		held.push(file);
+		file.st = fs.fstatSync(fd, { bigint: true });
+		if (!file.st[kind]()) throw new Error("unsafe index lock: " + name);
+		// The subprocess locks the inherited open file description.
 		const busy = 75;
 		const result = spawnSync("flock", ["-sn", "-E", String(busy), "3"], {
 			stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8",
 		});
 		if (result.error) throw result.error;
-		if (result.status === busy) return "the retirement lock is held";
+		if (result.status === busy) throw new Error("the retirement lock is held: " + name);
 		if (result.status !== 0) {
-			throw new Error("Could not lock " + name + ": " + (result.stderr?.trim() || "flock failed"));
+			throw new Error("could not lock " + name + ": " + (result.stderr?.trim() || "flock failed"));
 		}
-		return check();
+		return file;
 	};
+	const mounted_file = (filename) => {
+		const escaped = filename.replace(/[ \t\n\\]/g, (char) =>
+			"\\" + char.charCodeAt(0).toString(8).padStart(3, "0"));
+		return fs.readFileSync(legacy_test_path("MOUNTINFO") ?? "/proc/self/mountinfo", "utf8")
+			.split("\n").some((line) => line.split(" ", 5)[4] === escaped);
+	};
+	let connection;
 	try {
-		let why;
 		try {
-			filename = fs.realpathSync(db);
+			const DatabaseSync = load_legacy_sqlite(extension);
+			const filename = fs.realpathSync(db);
 			const directory = dirname(filename);
-			const selected_directory = fs.statSync(directory, { bigint: true });
-			const selected_database = fs.lstatSync(filename, { bigint: true });
-			why = lock(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, "isDirectory", selected_directory) ??
-				lock(filename + ".flock", O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK, "isFile") ??
-				lock(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, "isFile", selected_database);
-		} catch (error) {
-			why = refused(error);
-		}
-		if (why) return on_unavailable(why);
-		return use(filename, () => {
-			try {
-				return check();
-			} catch (error) {
-				return refused(error);
+			const selected_directory = entry(directory);
+			const selected_database = entry(filename);
+			if (!selected_database?.isFile()) throw new Error("database is missing or is not a regular file");
+			const identity = selected_database.dev + ":" + selected_database.ino;
+			if (expected !== undefined && identity !== expected) throw new Error("another file is at the database path now");
+
+			const dir_lock = lock(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, "isDirectory");
+			const anchor = "/proc/self/fd/" + dir_lock.fd;
+			if (!same(dir_lock.st, selected_directory) || !same(dir_lock.st, fs.statSync(anchor, { bigint: true }))) {
+				throw new Error("the held directory does not match " + directory);
 			}
-		});
+			const anchored_db = anchor + "/" + basename(filename);
+			const revalidate = () => {
+				for (const { name, st } of held) {
+					if (!same(st, entry(name))) throw new Error(name + " changed while it was locked");
+				}
+				if (entry(anchor + "/codegraph.db.retirement")) throw new Error("a retirement of the database is pending");
+				if (fs.realpathSync(db) !== filename) throw new Error(db + " names another file now");
+				const current = entry(anchored_db);
+				if (!same(selected_database, current) || !current.isFile() || current.nlink !== 1n) {
+					throw new Error("database entry changed or has another link: " + filename);
+				}
+			};
+			revalidate();
+			if (mounted_file(filename)) throw new Error("the database file is a mount point");
+			const sidecar_flags = O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+			if (mode === "rw") {
+				lock(anchor + "/codegraph.db.mutation", sidecar_flags, "isFile");
+				revalidate();
+			}
+			lock(filename + ".flock", sidecar_flags, "isFile");
+			revalidate();
+
+			const uri = pathToFileURL(anchored_db);
+			uri.searchParams.set("vfs", "codegraph-guarded");
+			uri.searchParams.set("codegraph_retirement", "1");
+			uri.searchParams.set("mode", mode);
+			uri.searchParams.set("codegraph_inode", identity);
+			legacy_test_barrier("BEFORE_OPEN");
+			// The VFS checks the inode and takes a shared flock on SQLite's own descriptor.
+			connection = new DatabaseSync(uri.href, { readOnly: mode === "ro", allowExtension: true });
+			revalidate();
+			legacy_test_barrier("AFTER_OPEN");
+			revalidate();
+			connection.loadExtension(extension, provenance_entry);
+			connection.enableLoadExtension(false);
+			const result = connection.prepare("SELECT codegraph_legacy_file_has_moved() AS moved").get();
+			if (result?.moved !== 0) throw new Error("the opened database has moved");
+		} catch (error) {
+			return on_unavailable("Cannot verify the SQLite retirement lock: " + error.message, error);
+		}
+		return use(connection);
 	} finally {
-		// SQLite has closed: release the database, then the sidecar, then the directory.
-		for (const { fd } of held.reverse()) fs.closeSync(fd);
+		try {
+			connection?.close();
+		} finally {
+			// The database lock is released by SQLite, then the sidecars and directory.
+			for (const { fd } of held.reverse()) fs.closeSync(fd);
+		}
 	}
 };
 `;

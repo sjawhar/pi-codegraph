@@ -11,9 +11,17 @@
  */
 
 import { spawn } from "node:child_process";
-import { mkdir, readdir, readFile, readlink, stat } from "node:fs/promises";
+import {
+	mkdir,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	stat,
+} from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { guarded_sqlite_extension } from "./cli_command";
 import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 import { INDEX_DATABASE, OVERLAY_DATABASE } from "./index_target";
 import { descendants, proc_stat } from "./process_tree";
@@ -34,18 +42,19 @@ export type OpenDatabase = {
 /** What a stopped write leaves to flush, and the runtime that can open it. */
 export type FlushTarget = {
 	readonly runtime: string;
+	readonly extension?: string;
 	readonly databases: readonly OpenDatabase[];
 };
 
 /**
  * The flush, run as `<runtime> -e WAL_FLUSH_SCRIPT <db> <dev> <ino>
- * <floor-bytes> <log> <hold-wait-ms>` on CodeGraph's own runtime, which has
+ * <floor-bytes> <log> <hold-wait-ms> <extension>` on CodeGraph's own runtime, which has
  * `node:sqlite`. CommonJS, so `-e` runs it on any Node that CodeGraph supports.
  */
 export const WAL_FLUSH_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
-const [db, dev, ino, floor, log, hold_wait] = process.argv.slice(1);
+const [db, dev, ino, floor, log, hold_wait, extension] = process.argv.slice(1);
 const WRITE_ACTIONS = ["init", "index", "sync"];
 ${LEGACY_INDEX_LOCK_SCRIPT}
 const record = (fields) => {
@@ -89,8 +98,26 @@ const write_run_holds = () =>
 		const cli = argv.findIndex((arg) => arg.endsWith("/codegraph.js") || arg.endsWith("/codegraph"));
 		return cli >= 0 && WRITE_ACTIONS.includes(argv[cli + 1]) && holds_database(pid);
 	});
-const checkpoint = (before, filename = db, changed = () => undefined) => {
-	// A rebuild or retirement can replace the file while we wait.
+const checkpoint = (con, before) => {
+	const started = Date.now();
+	// PASSIVE copies frames without waiting for the writer lock. Keep the subsequent
+	// TRUNCATE wait below CodeGraph's 5-second writer busy timeout.
+	const passive = con.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+	con.exec("PRAGMA busy_timeout = 1000");
+	const r = con.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+	record({
+		flush: "checkpoint",
+		passive,
+		busy: r.busy,
+		log: r.log,
+		checkpointed: r.checkpointed,
+		wal_before: before,
+		wal_after: wal_bytes(),
+		ms: Date.now() - started,
+	});
+};
+const checkpoint_overlay = (before) => {
+	// A rebuild can replace the file while we wait.
 	let st;
 	try {
 		st = fs.statSync(db, { bigint: true });
@@ -101,32 +128,17 @@ const checkpoint = (before, filename = db, changed = () => undefined) => {
 		return record({ flush: "skipped", why: "another file is at the database path now" });
 	}
 	const { DatabaseSync } = require("node:sqlite");
-	const started = Date.now();
-	const con = new DatabaseSync(filename);
+	const con = new DatabaseSync(db);
 	try {
-		// SQLite reads nothing until the first statement: the path must still name the locked file.
-		const why = changed();
-		if (why) return record({ flush: "skipped", why, wal_before: before });
-		// PASSIVE copies frames without waiting for the writer lock. Keep the subsequent
-		// TRUNCATE wait below CodeGraph's 5-second writer busy timeout.
-		const passive = con.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
-		con.exec("PRAGMA busy_timeout = 1000");
-		const r = con.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
-		record({
-			flush: "checkpoint",
-			passive,
-			busy: r.busy,
-			log: r.log,
-			checkpointed: r.checkpointed,
-			wal_before: before,
-			wal_after: wal_bytes(),
-			ms: Date.now() - started,
-		});
+		return checkpoint(con, before);
 	} finally {
 		con.close();
 	}
 };
 const main = async () => {
+	if (process.platform !== "linux" && path.basename(db) === ${JSON.stringify(INDEX_DATABASE)}) {
+		return record({ flush: "skipped", why: "Cannot verify the SQLite retirement lock outside Linux" });
+	}
 	let st;
 	try {
 		st = fs.statSync(db, { bigint: true });
@@ -147,10 +159,14 @@ const main = async () => {
 	if (before <= Number(floor)) {
 		return record({ flush: "skipped", why: "log is at or below the floor", wal_before: before });
 	}
-	if (path.basename(db) !== ${JSON.stringify(INDEX_DATABASE)}) return checkpoint(before);
+	if (${OVERLAY_DATABASE}.test(path.basename(db))) return checkpoint_overlay(before);
+	if (path.basename(db) !== ${JSON.stringify(INDEX_DATABASE)}) {
+		return record({ flush: "skipped", why: "unrecognized CodeGraph database name" });
+	}
 
-	return with_legacy_index_lock(db, (filename, changed) => checkpoint(before, filename, changed), (why) =>
-		record({ flush: "skipped", why, wal_before: before }),
+	return with_legacy_database({ db, extension, mode: "rw", expected: dev + ":" + ino },
+		(con) => checkpoint(con, before),
+		(why) => record({ flush: "skipped", why, wal_before: before }),
 	);
 };
 main().catch((err) => record({ flush: "failed", error: String((err && err.message) || err) }));
@@ -197,6 +213,21 @@ const open_databases = async (pid: number): Promise<OpenDatabase[]> => {
 	return found;
 };
 
+async function flush_extension(pid: number) {
+	try {
+		const argv = (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0");
+		// The bundle and npm launch Node with switches followed by the entry script.
+		const entry = argv.slice(1).find((arg) => !arg.startsWith("-"));
+		if (!entry) return undefined;
+		const path = isAbsolute(entry)
+			? entry
+			: resolve(await readlink(`/proc/${pid}/cwd`), entry);
+		return guarded_sqlite_extension(await realpath(path));
+	} catch {
+		return undefined;
+	}
+}
+
 async function flush_target(
 	pid: number,
 	databases: readonly OpenDatabase[],
@@ -204,8 +235,13 @@ async function flush_target(
 ): Promise<FlushTarget | undefined> {
 	try {
 		const runtime = await readlink(`/proc/${pid}/exe`);
+		const extension = databases.some(
+			(db) => basename(db.path) === INDEX_DATABASE,
+		)
+			? await flush_extension(pid)
+			: undefined;
 		if (start !== undefined && (await proc_stat(pid))[19] !== start) return;
-		return { runtime, databases };
+		return { runtime, databases, ...(extension && { extension }) };
 	} catch {
 		return undefined;
 	}
@@ -259,6 +295,7 @@ export const start_wal_flush = async (target: FlushTarget): Promise<void> => {
 				String(WAL_FLOOR_BYTES),
 				log,
 				String(HOLD_WAIT_MS),
+				target.extension ?? "",
 			],
 			{ detached: true, stdio: "ignore" },
 		);

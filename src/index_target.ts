@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	lstat,
@@ -19,7 +20,12 @@ import {
 	relative,
 	resolve,
 } from "node:path";
-import { Worker } from "node:worker_threads";
+import { promisify } from "node:util";
+import {
+	type CliCommand,
+	cli_command,
+	cli_sqlite_runtime,
+} from "./cli_command";
 import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 
 export const INDEX_DATABASE = "codegraph.db";
@@ -142,69 +148,57 @@ async function default_directory(root: string) {
 	return DEFAULT_DIR;
 }
 
+const exec_file = promisify(execFile);
+const SCHEMA_PROBE_SCRIPT = `
+const { join } = require("node:path");
+${LEGACY_INDEX_LOCK_SCRIPT}
+const [extension, ...directories] = process.argv.slice(1);
+const selected = directories.find((directory) => {
+	const db = join(directory, ${JSON.stringify(INDEX_DATABASE)});
+	// SQLITE_NOTADB is a negative result. A busy or unverifiable index still
+	// takes precedence over an ancestor.
+	const unknown = (error) => error?.errcode !== 26;
+	try {
+		return with_legacy_database({ db, extension, mode: "ro" }, (connection) =>
+			Boolean(connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get()),
+			(_reason, error) => unknown(error));
+	} catch (error) {
+		return unknown(error);
+	}
+});
+process.stdout.write(JSON.stringify(selected ?? null));
+`;
+
 // Match the CLI's read-only schema check only when selecting between indexes or
-// acting on the lock ourselves. SQLite I/O must not block the runner's deadline.
-function initialized_directory(
+// acting on the lock ourselves. The subprocess isolates SQLite's global VFS.
+async function initialized_directory(
 	directories: string[],
+	cwd: string,
 	signal: AbortSignal,
+	command?: CliCommand,
 ): Promise<string | undefined> {
 	signal.throwIfAborted();
-	if (directories.length === 0) return Promise.resolve(undefined);
-	return new Promise((accept, reject) => {
-		const cancelled = new Int32Array(
-			new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+	if (directories.length === 0 || process.platform !== "linux")
+		return directories[0];
+	try {
+		const cli = command ?? (await cli_command([], cwd, process.env, signal));
+		const sqlite = await cli_sqlite_runtime(cli, cwd, signal);
+		signal.throwIfAborted();
+		if (!sqlite) return directories[0];
+		const { stdout } = await exec_file(
+			sqlite.runtime,
+			["-e", SCHEMA_PROBE_SCRIPT, sqlite.extension, ...directories],
+			{ cwd, env: cli.env, signal, killSignal: "SIGKILL" },
 		);
-		const worker = new Worker(
-			`
-			const { parentPort, workerData } = require("node:worker_threads");
-			const { DatabaseSync } = require("node:sqlite");
-			const { join } = require("node:path");
-			${LEGACY_INDEX_LOCK_SCRIPT}
-			const { directories, cancelled } = workerData;
-			const is_cancelled = () => Atomics.load(cancelled, 0) !== 0;
-			const selected = directories.find((directory) => {
-				if (is_cancelled()) return false;
-				try {
-					const path = join(directory, ${JSON.stringify(INDEX_DATABASE)});
-					return with_legacy_index_lock(path, (filename, changed) => {
-						if (is_cancelled()) return false;
-						const db = new DatabaseSync(filename, { readOnly: true });
-						try {
-							if (changed()) return true;
-							return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get());
-						} finally {
-							db.close();
-						}
-					}, () => true);
-				} catch (error) {
-					// A busy or inaccessible SQLite database is an unknown, not a reason to fall back.
-					return error.errcode !== 26;
-				}
-			});
-			parentPort.postMessage(selected);
-		`,
-			{ eval: true, workerData: { directories, cancelled } },
-		);
-		const abort = () => {
-			// Let the worker finish any lock or SQLite I/O and close its descriptors.
-			Atomics.store(cancelled, 0, 1);
-			worker.unref();
-			reject(signal.reason);
-		};
-		signal.addEventListener("abort", abort, { once: true });
-		worker.once("message", (directory: string | undefined) => {
-			signal.removeEventListener("abort", abort);
-			accept(directory);
-		});
-		worker.once("error", (error) => {
-			signal.removeEventListener("abort", abort);
-			reject(error);
-		});
-		worker.once("exit", () => {
-			signal.removeEventListener("abort", abort);
-			reject(new Error("CodeGraph schema probe exited without a result."));
-		});
-	});
+		const selected: unknown = JSON.parse(stdout);
+		return selected === null
+			? undefined
+			: (directories.find((directory) => directory === selected) ??
+					directories[0]);
+	} catch {
+		signal.throwIfAborted();
+		return directories[0];
+	}
 }
 
 async function directory_entries(directory: string) {
@@ -352,6 +346,7 @@ export async function prepare_index_target(
 	cwd: string,
 	signal: AbortSignal,
 	checkout_root?: string,
+	command?: CliCommand,
 ): Promise<IndexTarget> {
 	const request = index_request(args, cwd);
 	if (!request) return { args };
@@ -410,7 +405,7 @@ export async function prepare_index_target(
 		}
 		const selected =
 			candidates.length > 1
-				? await initialized_directory(candidates, signal)
+				? await initialized_directory(candidates, cwd, signal, command)
 				: candidates[0];
 		if (!selected && action !== "init") {
 			throw new Error(
@@ -467,6 +462,6 @@ export async function prepare_index_target(
 	const directory =
 		directories.length < 2 && action !== "unlock"
 			? directories[0]
-			: await initialized_directory(directories, signal);
+			: await initialized_directory(directories, cwd, signal, command);
 	return { args, directory };
 }

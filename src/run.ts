@@ -215,6 +215,7 @@ const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 				working_dir,
 				background.signal,
 				options.checkout_root,
+				options.command,
 			);
 			alias = target.alias;
 			if (background.signal.aborted) {
