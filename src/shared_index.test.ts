@@ -437,6 +437,8 @@ describe.skipIf(process.platform === "win32")(
 			const db = new DatabaseSync(join(index, "codegraph.db"));
 			db.exec("CREATE TABLE nodes (id INTEGER)");
 			db.close();
+			// Stock 1.6.4 reports the index as initialized through the symlink.
+			ws.set_state({ initialized: true });
 			const lock = join(index, "codegraph.lock");
 			writeFileSync(lock, "999999999");
 			expect((await ws.run({ action: "unlock" })).exit).toBe(0);
