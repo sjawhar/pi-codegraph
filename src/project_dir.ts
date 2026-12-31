@@ -1,5 +1,5 @@
 import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 /** The directory an init or index runs in, with its identity when the call began. */
 export type ProjectDir = { path: string; dev: number; ino: number };
@@ -45,8 +45,12 @@ export function project_dir(
  * physical root, or an alias of it, which the runner reads only once it has
  * prepared the CLI's arguments: a move during that preparation, with another
  * directory put at the old path, keeps both identities and fails only the
- * last test. The runner calls this with nothing to await between it and the
- * spawn.
+ * last test. That test does not catch a move of the worktree beneath the new
+ * directory at its old path, with the call's link re-pointed there: the CLI
+ * then runs on the new directory. An init can create an index there, and an
+ * index deletes and rebuilds the database at the data path it selects there:
+ * the new directory's own, or, through an index alias, the moved worktree's.
+ * The runner calls this with nothing to await between it and the spawn.
  */
 export function project_dir_changed(
 	action: string,
@@ -62,7 +66,8 @@ export function project_dir_changed(
 	if (!project || !cli) return undefined;
 	try {
 		const below = relative(realpathSync(cli.path), realpathSync(project.path));
-		if (!isAbsolute(below) && !/^\.\.(?:[/\\]|$)/.test(below)) return undefined;
+		if (!isAbsolute(below) && below !== ".." && !below.startsWith(`..${sep}`))
+			return undefined;
 	} catch {}
 	return `CodeGraph did not run ${action}: ${project.path} no longer lies in ${cli.path}, the directory the CLI would build in; another process moved a directory while the call waited.`;
 }
