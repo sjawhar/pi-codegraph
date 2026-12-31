@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestProject } from "vitest/node";
 
-const FORK_REV = "7a44847343c899879c9aeee4b290c7c4208ea6c5";
+// sjawhar/codegraph #9's head. Its src/db/fts-scorer.c is the same file as at
+// 7a448473, so SOURCE_HASH did not change.
+const FORK_REV = "20b92f5a68ebd14e13e6b51aa3f236ca387b4ac3";
 const SOURCE_HASH =
 	"73b66379c2b81fbbda72cbe24d08288527728e669f0bbfe3e7264a084389ab7f";
 const HEADERS_HASH =

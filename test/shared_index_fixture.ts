@@ -59,10 +59,10 @@ const state_file = path.join(root, 'status.json');
 const indexPath = path.join(root, process.env.CODEGRAPH_DIR ?? '.codegraph');
 const state = state_at(root);
 const mode = state.mode;
-// Fork 7a448473 src/directory.ts:136-147 marks an unlisted checkout's legacy state unknown.
+// Fork 20b92f5a src/directory.ts:136-147 marks an unlisted checkout's legacy state unknown.
 const legacy_unknown = !mode && fs.existsSync(path.join(indexPath, 'codegraph.db.retirement'));
 fs.appendFileSync(process.env.FIXTURE_LOG, JSON.stringify([process.argv[1], action, ...args]) + '\\n');
-// init options from fork 7a448473 src/bin/codegraph.ts:1220-1225, not from the adapter's INIT_FLAGS.
+// init options from fork 20b92f5a src/bin/codegraph.ts:1230-1235, not from the adapter's INIT_FLAGS.
 const init_options = ['-i', '--index', '-f', '--force', '-v', '--verbose', '-y', '--yes', '--local-only', '--base'];
 const unknown_option = action === 'init' && args.find((arg) => arg.startsWith('-') && !init_options.includes(arg));
 if (unknown_option) {
@@ -73,11 +73,11 @@ if (action === 'status') {
   if (args.includes('--json') && state.probeExit) process.exit(state.probeExit);
   const status = { initialized: state.initialized ?? (mode === 'shared' && state.state === 'ready'), version: '1.6.4', projectPath: root, indexPath, lastIndexed: null };
   if (mode === 'shared') Object.assign(status, state);
-  // Fork 7a448473 src/bin/codegraph.ts:1652-1666 adds these fields to the uninitialized report.
+  // Fork 20b92f5a src/bin/codegraph.ts:1660-1674 adds these fields to the uninitialized report.
   if (legacy_unknown) Object.assign(status, { initialized: false, mode: 'local', state: 'unknown' });
   console.log(args.includes('--json') ? JSON.stringify(state.probeStatus ?? status) : (state.statusText ?? (mode ? ${JSON.stringify(SHARED_STATUS)} : 'Stock status')));
 } else if (legacy_unknown) {
-  // Fork 7a448473 src/bin/codegraph.ts:1571 and 2084 report directory.ts:164.
+  // Fork 20b92f5a src/bin/codegraph.ts:1580 and 2101 report directory.ts:164.
   const failure = action === 'sync' ? 'Failed to sync' : 'Search failed';
   console.error('✗ ' + failure + ': Legacy CodeGraph database state is unknown at ' + path.join(indexPath, 'codegraph.db') + ': retirement rollback is incomplete');
   process.exit(1);
