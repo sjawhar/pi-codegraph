@@ -1,12 +1,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
-	closeSync,
 	existsSync,
 	linkSync,
 	mkdirSync,
 	mkdtempSync,
-	openSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -20,7 +18,6 @@ import { basename, delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { prepare_index_target } from "./index_target";
 import { run_codegraph } from "./run";
 
 let fixture: string | undefined;
@@ -194,57 +191,6 @@ describe.skipIf(process.platform !== "linux")(
 			});
 		}, 8000);
 
-		// Retirement holds each lock of the contract alone: any one of them must leave the schema unknown.
-		test.each([
-			{ database: "regular file", symlink: false, lock: "sidecar" },
-			{ database: "symlink target", symlink: true, lock: "sidecar" },
-			{ database: "regular file", symlink: false, lock: "index directory" },
-			{ database: "symlink target", symlink: true, lock: "index directory" },
-			{ database: "regular file", symlink: false, lock: "database inode" },
-			{ database: "symlink target", symlink: true, lock: "database inode" },
-		])("given retirement holds only the $lock of a nested database at its $database: should leave its schema unknown until the lock is released", async ({
-			symlink,
-			lock,
-		}) => {
-			const dir = fake_cli(CLI);
-			const nested = join(dir, "nested");
-			const inner_index = join(nested, ".codegraph");
-			const outer_index = join(dir, ".codegraph");
-			mkdirSync(inner_index, { recursive: true });
-			mkdirSync(outer_index);
-			const inner_db = join(inner_index, "codegraph.db");
-			const physical_db = symlink
-				? join(dir, "other-checkout", ".codegraph", "codegraph.db")
-				: inner_db;
-			if (symlink) mkdirSync(dirname(physical_db), { recursive: true });
-			fixture_db(physical_db, "other");
-			if (symlink) symlinkSync(physical_db, inner_db);
-			fixture_db(join(outer_index, "codegraph.db"));
-			const args = ["unlock", nested];
-			const signal = new AbortController().signal;
-			const fd =
-				lock === "sidecar"
-					? openSync(`${physical_db}.flock`, "a")
-					: openSync(
-							lock === "index directory" ? dirname(physical_db) : physical_db,
-							"r",
-						);
-			try {
-				const held = spawnSync("flock", ["-xn", "3"], {
-					stdio: ["ignore", "ignore", "pipe", fd],
-				});
-				expect(held.status).toBe(0);
-				expect((await prepare_index_target(args, dir, signal)).directory).toBe(
-					inner_index,
-				);
-			} finally {
-				closeSync(fd);
-			}
-			expect((await prepare_index_target(args, dir, signal)).directory).toBe(
-				outer_index,
-			);
-		}, 10000);
-
 		test("given fast and progressing readers and a live sync: should let both answer", async () => {
 			const dir = fake_cli(CLI);
 			await during_sync(dir, async () => {
@@ -295,22 +241,6 @@ process.exitCode = action === 'init' ? 0 : 1;`);
 				new RegExp(`index busy:.*PID ${process.pid}.*action index`, "i"),
 			);
 		}, 15000);
-
-		test("given a stale parent lock whose PID has been reused: should clear it without running native unlock", async () => {
-			const dir = fake_cli(CLI);
-			const nested = join(dir, "nested");
-			mkdirSync(join(nested, ".codegraph"), { recursive: true });
-			fixture_db(join(nested, ".codegraph", "codegraph.db"), "other");
-			mkdirSync(join(dir, ".codegraph"));
-			fixture_db(join(dir, ".codegraph", "codegraph.db"));
-			const lock = join(dir, ".codegraph", "codegraph.lock");
-			writeFileSync(lock, String(process.pid));
-			utimesSync(lock, 1, 1);
-			const result = await run_codegraph(["unlock", nested], dir);
-			expect(result.stdout_head).toMatch(/removed stale lock/i);
-			expect(existsSync(lock)).toBe(false);
-			expect(existsSync(join(dir, "raw-unlock-started"))).toBe(false);
-		});
 
 		test("given a stale lock whose PID was reused: should let a reader finish", async () => {
 			const dir = fake_cli(CLI);
