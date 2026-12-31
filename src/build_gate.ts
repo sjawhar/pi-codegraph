@@ -18,7 +18,6 @@
 
 import { closeSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
 	busy_holder,
@@ -31,7 +30,12 @@ import {
 	still_at,
 	write_record,
 } from "./build_lock";
-import { memory_headroom, own_use, type Unmeasured } from "./memory_headroom";
+import {
+	type Headroom,
+	memory_headroom,
+	own_use,
+	type Unmeasured,
+} from "./memory_headroom";
 
 const GIB = 1024 ** 3;
 
@@ -42,12 +46,13 @@ const GIB = 1024 ** 3;
  * build holds it. Not under ~/.cache either, which cache trims empty: the next
  * builder then locks a new file beside the running build. Every builder that
  * sees this path queues on one file; a builder in a mount namespace that does
- * not see it is not serialized with the others.
+ * not see it is not serialized with the others. The parts are joined as text,
+ * as the session's warm-up and the image's codegraph join them: path.join
+ * would fold a "link/.." that the kernel follows through the link.
  */
 export function build_lock_path(env: NodeJS.ProcessEnv = process.env) {
-	const state =
-		env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state");
-	return env.CODEGRAPH_BUILD_LOCK || join(state, "codegraph", "build.lock");
+	const state = env.XDG_STATE_HOME || `${env.HOME || homedir()}/.local/state`;
+	return env.CODEGRAPH_BUILD_LOCK || `${state}/codegraph/build.lock`;
 }
 
 export const BUILD_GATE = {
@@ -106,9 +111,11 @@ const gib = (bytes: number) => (bytes / GIB).toFixed(1);
  * One memory sample, with what this process itself holds, raced against the
  * deadline and the caller's signal, so a read that is slow to return neither
  * starts a build after the deadline nor keeps the lock past a cancel. "late"
- * when the deadline comes first.
+ * when the deadline comes first. A signal that is already aborted, as by a
+ * cancel during the caller's index probe, stops it before it reads.
  */
 async function sample(deadline: number, signal: AbortSignal) {
+	signal.throwIfAborted();
 	const timer = new AbortController();
 	const stop = () => timer.abort();
 	signal.addEventListener("abort", stop, { once: true });
@@ -194,11 +201,22 @@ export async function enter_build_gate(
 		);
 	const wants_memory = async () =>
 		need > 0 && (job.needs_memory === undefined || (await job.needs_memory()));
+	// This process holds its own memory for the whole wait, so a limit that
+	// leaves nothing beside it never makes room for a build.
+	const no_room = (room: { ceiling: Headroom["ceiling"]; held: number }) =>
+		room.ceiling.limit - room.held > 0
+			? undefined
+			: refuse(
+					`the ${gib(room.ceiling.limit)} GiB memory limit at ${room.ceiling.source} leaves no memory beside the ${gib(room.held)} GiB this process holds`,
+					"Retry from a process that holds less memory, or under a larger limit.",
+				);
 	// A cgroup it cannot measure is no reason to queue for the lock.
 	if (await wants_memory()) {
 		const first = await sample(deadline, signal);
 		if (first === "late") return late(undefined);
 		if ("unmeasured" in first) return unmeasured(first);
+		const none = no_room(first);
+		if (none) return none;
 	}
 	const notes: string[] = [];
 	let lock: Lock | undefined;
@@ -291,6 +309,11 @@ export async function enter_build_gate(
 					if ("unmeasured" in room) {
 						release();
 						return unmeasured(room);
+					}
+					const none = no_room(room);
+					if (none) {
+						release();
+						return none;
 					}
 					// This process holds its own memory for the whole wait, so a limit
 					// that leaves less than one build's need beside it never makes room

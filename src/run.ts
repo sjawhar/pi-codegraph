@@ -230,10 +230,8 @@ export const run_codegraph = (
 
 		const run = async () => {
 			const project = project_dir(args, working_dir);
-			if (project && "refused" in project) {
-				finish(failed(project.refused));
-				return;
-			}
+			if (project && "refused" in project)
+				return finish(failed(project.refused));
 			const target = await prepare_index_target(
 				args,
 				working_dir,
@@ -244,6 +242,10 @@ export const run_codegraph = (
 				if (alias) void remove_index_alias(alias).catch(() => undefined);
 				return;
 			}
+			// A linked worktree's CLI path: its physical root or an alias of it.
+			const cli_dir = project_dir(target.args, working_dir);
+			if (cli_dir && "refused" in cli_dir)
+				return finish(failed(cli_dir.refused));
 			const directory = target.directory;
 			if (action === "unlock" && !directory) {
 				finish(failed("CodeGraph index is not initialized in this project."));
@@ -327,11 +329,8 @@ export const run_codegraph = (
 					background.signal,
 				);
 			if (background.signal.aborted) return;
-			const changed = project_dir_changed(action, project);
-			if (changed) {
-				finish(failed(changed));
-				return;
-			}
+			const changed = project_dir_changed(action, project, cli_dir);
+			if (changed) return finish(failed(changed));
 			const temp_file_path = join(
 				tmpdir(),
 				`codegraph-${action}-${Date.now()}-${randomBytes(RANDOM_BYTES_LENGTH).toString("hex")}.txt`,

@@ -222,14 +222,32 @@ export async function memory_headroom(): Promise<Headroom | Unmeasured> {
  * What this process itself holds that the kernel cannot reclaim while it
  * runs: its anonymous and shared-memory pages, as a pod has no swap. A build
  * waits in this process, so this much of each limit on its path stays in use
- * for the whole wait. Node's resident size, which also counts file pages, when
- * /proc/self/status cannot be read.
+ * for the whole wait. Read as proportional counts from
+ * /proc/self/smaps_rollup: a page mapped twice, or shared with another
+ * process, is charged to a cgroup once, and the resident counts of
+ * /proc/self/status count it once per mapping. Too high a count here lowers
+ * the memory a build waits for. Those resident counts when smaps_rollup gives
+ * no proportional ones, and Node's resident size, which also counts file
+ * pages, when neither file can be read.
  */
 export async function own_use() {
-	const source = join(MEMORY_SOURCES.proc_root, "self", "status");
-	const status = await readFile(source, "utf8").catch(() => "");
-	const kib = (key: string) =>
-		Number(new RegExp(`^${key}:\\s+(\\d+) kB$`, "m").exec(status)?.[1]) * 1024;
-	const held = kib("RssAnon") + kib("RssShmem");
-	return Number.isFinite(held) ? held : process.memoryUsage().rss;
+	const read = async (name: string, keys: readonly string[]) => {
+		const source = join(MEMORY_SOURCES.proc_root, "self", name);
+		const text = await readFile(source, "utf8").catch(() => "");
+		return keys.reduce(
+			(sum, key) =>
+				sum +
+				Number(new RegExp(`^${key}:\\s+(\\d+) kB$`, "m").exec(text)?.[1]) *
+					1024,
+			0,
+		);
+	};
+	for (const [name, keys] of [
+		["smaps_rollup", ["Pss_Anon", "Pss_Shmem"]],
+		["status", ["RssAnon", "RssShmem"]],
+	] as const) {
+		const held = await read(name, keys);
+		if (Number.isFinite(held)) return held;
+	}
+	return process.memoryUsage().rss;
 }

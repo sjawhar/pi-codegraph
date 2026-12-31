@@ -215,10 +215,10 @@ export const level = (max: number, current: number, dirty = 0): Level => ({
 /**
  * Points MEMORY_SOURCES at a fixture in `dir`: a cgroup2 mount rooted at
  * `mount_root`, a process whose /proc/self/cgroup names `membership` and whose
- * /proc/self/status gives it `held` bytes of anonymous memory (none by
- * default), a /proc/meminfo of 64 GiB with 48 GiB available, and `levels`,
- * keyed by path below the mount ("" is the mount's own root). Returns the
- * mount point.
+ * /proc/self/smaps_rollup and /proc/self/status give it `held` bytes of
+ * anonymous memory (none by default), a /proc/meminfo of 64 GiB with 48 GiB
+ * available, and `levels`, keyed by path below the mount ("" is the mount's
+ * own root). Returns the mount point.
  */
 export function cgroup_fixture(
 	dir: string,
@@ -243,6 +243,10 @@ export function cgroup_fixture(
 	writeFileSync(
 		join(proc, "self", "status"),
 		`VmRSS:\t${(where.held ?? 0) / 1024} kB\nRssAnon:\t${(where.held ?? 0) / 1024} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\n`,
+	);
+	writeFileSync(
+		join(proc, "self", "smaps_rollup"),
+		`Rss:\t${(where.held ?? 0) / 1024} kB\nPss_Anon:\t${(where.held ?? 0) / 1024} kB\nPss_Shmem:\t0 kB\n`,
 	);
 	writeFileSync(
 		join(proc, "meminfo"),

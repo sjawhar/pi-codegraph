@@ -226,6 +226,34 @@ describe.skipIf(process.platform !== "linux")("the gate's memory wait", () => {
 			expect(intervals(dir, [a as string])).toHaveLength(1);
 		}, 30_000);
 
+	// No wait frees memory this process holds itself; a share of nothing, or
+	// of less than nothing, would start a build at once.
+	for (const held_gib of [9, 10])
+		test(`given a 9 GiB limit and ${held_gib} GiB that this process holds: should refuse before it queues, and build nothing`, async () => {
+			const dir = fake_cli(BUILD_CLI);
+			const [a] = checkouts(dir, "a");
+			BUILD_GATE.headroom_bytes = 9 * GIB;
+			BUILD_GATE.wait_ms = 15_000;
+			const root = cgroup_fixture(
+				dir,
+				{
+					"": {
+						max: 9 * GIB,
+						current: 9 * GIB,
+						stat: `anon ${9 * GIB}\nfile 0\nactive_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n`,
+					},
+				},
+				{ held: held_gib * GIB },
+			);
+			const result = await run_codegraph(["init", a as string], a);
+			expect(result.exit_code).toBe(-1);
+			expect(result.stdout_head).toBe(
+				`CodeGraph did not start the init: the 9.0 GiB memory limit at ${root} leaves no memory beside the ${held_gib}.0 GiB this process holds. Retry from a process that holds less memory, or under a larger limit.`,
+			);
+			expect(existsSync(join(dir, "builds.jsonl"))).toBe(false);
+			expect(lock_free()).toBe(true);
+		}, 30_000);
+
 	test("given a cgroup that cannot be placed: should refuse before it queues, naming what it could not read", async () => {
 		const dir = fake_cli(BUILD_CLI);
 		const [a] = checkouts(dir, "a");

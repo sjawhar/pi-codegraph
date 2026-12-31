@@ -123,6 +123,15 @@ describe("build_lock_path()", () => {
 			}),
 		).toBe("/x/l");
 	});
+
+	test("given an XDG_STATE_HOME through a link and '..': should keep the path as text, as the kernel follows the link", () => {
+		expect(
+			build_lock_path({
+				HOME: "/home/someone",
+				XDG_STATE_HOME: "/s/link/../state",
+			}),
+		).toBe("/s/link/../state/codegraph/build.lock");
+	});
 });
 
 describe.skipIf(process.platform !== "linux")("the pod's build lock", () => {

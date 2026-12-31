@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { memory_headroom } from "./memory_headroom";
+import { MEMORY_SOURCES, memory_headroom, own_use } from "./memory_headroom";
 import { cgroup_fixture, GIB, level, reset_gate } from "./test_gate";
 
 let scratch: string | undefined;
@@ -23,6 +23,36 @@ const nested = {
 	"": level(32 * GIB, 20 * GIB),
 	session: level(16 * GIB, 12 * GIB),
 };
+
+describe("own_use()", () => {
+	const MIB = 1024 ** 2;
+	// 16 MiB of shared memory mapped twice: status counts it once per mapping,
+	// smaps_rollup's proportional count once.
+	const status = `RssAnon:\t${100 * 1024} kB\nRssFile:\t${50 * 1024} kB\nRssShmem:\t${32 * 1024} kB\n`;
+	const rollup = `Rss:\t${182 * 1024} kB\nPss_Anon:\t${100 * 1024} kB\nPss_File:\t${50 * 1024} kB\nPss_Shmem:\t${16 * 1024} kB\n`;
+	for (const [label, files, held] of [
+		["both files", { status, smaps_rollup: rollup }, 116 * MIB],
+		["status alone", { status }, 132 * MIB],
+		[
+			"a smaps_rollup without proportional counts",
+			{ status, smaps_rollup: `Rss:\t${182 * 1024} kB\n` },
+			132 * MIB,
+		],
+	] as const)
+		test(`given ${label}: should count anonymous and shared memory, each page once where it can`, async () => {
+			const proc = join(fixture_dir(), "proc");
+			mkdirSync(join(proc, "self"), { recursive: true });
+			for (const [name, text] of Object.entries(files))
+				writeFileSync(join(proc, "self", name), text);
+			MEMORY_SOURCES.proc_root = proc;
+			expect(await own_use()).toBe(held);
+		});
+
+	test("given neither file: should fall back to Node's resident size", async () => {
+		MEMORY_SOURCES.proc_root = join(fixture_dir(), "proc");
+		expect(await own_use()).toBeGreaterThan(0);
+	});
+});
 
 describe("memory headroom", () => {
 	test("given page cache in the cgroup: should count only the rest as in use", async () => {
