@@ -115,6 +115,9 @@ function register_tool() {
 function setup() {
 	const dir = mkdtempSync(join(tmpdir(), "codegraph-shared-test-"));
 	onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+	// A test that times out must not keep driving the tool into the next test.
+	const controller = new AbortController();
+	onTestFinished(() => controller.abort());
 	const root = join(dir, "nested checkout");
 	const store = join(dir, "base store");
 	const log = join(dir, "calls.jsonl");
@@ -172,7 +175,7 @@ process.exit(${exit});\n`,
 		const result = await tool.execute(
 			"test",
 			{ action: "search", query: "symbol", project_path: checkout, ...params },
-			undefined,
+			controller.signal,
 			undefined,
 			{} as Parameters<ToolDefinition["execute"]>[4],
 		);
@@ -201,6 +204,7 @@ process.exit(${exit});\n`,
 		run,
 		set_state,
 		shared,
+		signal: controller.signal,
 		store,
 	};
 }

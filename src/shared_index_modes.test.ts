@@ -51,7 +51,7 @@ describe.skipIf(process.platform === "win32")(
 			const index = join(ws.root, ".codegraph");
 			mkdirSync(index);
 			writeFileSync(join(index, "codegraph.db.retirement"), "");
-			const result = await run_codegraph(args, ws.root);
+			const result = await run_codegraph(args, ws.root, ws.signal);
 			expect({ result, calls: ws.calls() }).toEqual({
 				result: {
 					stdout_head: "",
