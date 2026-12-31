@@ -128,6 +128,21 @@ describe("format_output", () => {
 		expect(result.content[0]!.text).toContain("something went wrong");
 	});
 
+	test("given a failed command with only stderr: should show the stderr text once", () => {
+		const result = format_output(
+			{
+				stdout_head: "",
+				stderr: "error: unknown option '-q'\n",
+				exit_code: 1,
+				temp_file_path: "",
+			},
+			{ action: "sync" },
+		);
+		expect(result.content).toEqual([
+			{ type: "text", text: "error: unknown option '-q'" },
+		]);
+	});
+
 	test("given multi-byte UTF-8 near truncation boundary: should truncate on character boundary", () => {
 		const prefix = "a".repeat(51_000);
 		const suffix = "日本語のテキスト".repeat(50);

@@ -88,7 +88,11 @@ export const format_output = (
 		text = runner.stderr;
 	}
 
-	if (runner.exit_code !== 0 && runner.stderr.length > 0 && text.length > 0) {
+	if (
+		runner.exit_code !== 0 &&
+		runner.stderr.length > 0 &&
+		runner.stdout_head.length > 0
+	) {
 		text += `\n\n[stderr]\n${strip_ansi(runner.stderr)}`;
 	}
 
