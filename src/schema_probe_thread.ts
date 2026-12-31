@@ -88,6 +88,8 @@ export async function cli_status_directory(
 		directory_name === undefined
 			? context.env
 			: { ...context.env, CODEGRAPH_DIR: directory_name };
+	const changed = context_changed(context, "the stock status probe", cli);
+	if (changed) throw new Error(changed);
 	try {
 		const { stdout } = await exec_file(
 			cli.executable,

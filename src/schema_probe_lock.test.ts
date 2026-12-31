@@ -371,6 +371,49 @@ console.log(JSON.stringify({ initialized: true, indexPath: join(dirname(root), "
 			).toBe(parent);
 		});
 
+		test("given the stock CLI is replaced during a candidate status probe: should refuse the next probe without launching it", async () => {
+			const dir = fake_cli(
+				`
+const { renameSync, writeFileSync } = require("node:fs");
+if (process.argv[2] !== "status") process.exit(1);
+writeFileSync("first-status", process.argv[3]);
+renameSync("next-codegraph", "bundle/bin/codegraph");
+console.log(JSON.stringify({ initialized: false }));
+`,
+				false,
+			);
+			const root = join(dir, "worktree");
+			const nested = join(root, "nested");
+			linked_checkout(dir, root);
+			for (const checkout of [nested, root]) {
+				const index = join(checkout, ".codegraph");
+				mkdirSync(index, { recursive: true });
+				fixture_db(join(index, "codegraph.db"));
+			}
+			writeFileSync(
+				join(dir, "next-codegraph"),
+				`#!/bin/sh\ntouch replacement-ran\n`,
+				{ mode: 0o700 },
+			);
+			const args = ["unlock", nested];
+			const signal = new AbortController().signal;
+			const context = await call_context(args, dir, process.env, signal);
+			const refusal = await prepare_index_target(args, context, signal).then(
+				() => undefined,
+				(error: unknown) => String(error),
+			);
+			expect(readFileSync(join(dir, "first-status"), "utf8")).toBe(nested);
+			expect({
+				refusal,
+				replacement_ran: existsSync(join(dir, "replacement-ran")),
+			}).toEqual({
+				refusal: expect.stringContaining(
+					`${join(dir, "bundle", "bin", "codegraph")} is no longer the executable this call began with`,
+				),
+				replacement_ran: false,
+			});
+		});
+
 		test("given a nearer pending retirement with no main database: should leave the initialized ancestor lock in place", async () => {
 			const dir = fake_cli(CLI);
 			const nested = join(dir, "nested");
