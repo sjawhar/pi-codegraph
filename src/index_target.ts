@@ -240,6 +240,21 @@ export async function checkout_overlay_directory(
 	return directory;
 }
 
+/** True when `directory` holds a database with CodeGraph's schema, or one it cannot read. */
+export async function index_initialized(
+	directory: string,
+	cwd: string,
+	signal: AbortSignal,
+	command?: CliCommand,
+) {
+	if (!(await optional_stat(join(directory, INDEX_DATABASE), true))?.isFile())
+		return false;
+	return (
+		(await initialized_directory([directory], cwd, signal, command)) !==
+		undefined
+	);
+}
+
 async function assert_local_data(directory: string, signal: AbortSignal) {
 	const data = await optional_stat(directory);
 	if (!data) return [];

@@ -128,8 +128,8 @@ export default function register_codegraph_extension(pi: ExtensionAPI): void {
 				}),
 			),
 		}),
-		async execute(_id, params, signal, _on_update, _ctx) {
-			return route_action(params, signal);
+		async execute(_id, params, signal, on_update, _ctx) {
+			return route_action(params, signal, on_update);
 		},
 		renderCall: render_call,
 		renderResult: render_result,

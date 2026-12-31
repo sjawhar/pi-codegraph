@@ -213,9 +213,12 @@ export async function cli_sqlite_runtime(
 export async function cli_command(
 	args: readonly string[],
 	cwd: string,
-	env: NodeJS.ProcessEnv,
+	caller_env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
 ): Promise<CliCommand> {
+	// The CLI colours its output when CI or FORCE_COLOR is set; the extension
+	// reads that output (lock refusals) and shows it as text.
+	const env = { ...caller_env, NO_COLOR: "1" };
 	const fallback = {
 		executable: "codegraph",
 		args,

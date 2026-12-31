@@ -38,7 +38,10 @@ setTimeout(() => process.exit(0), 3000);
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		const pending = run_codegraph(["explore", "example"], dir);
 		try {
-			const ready_by = Date.now() + 2000;
+			// A setup wait, not what the row tests: a loaded pod can take seconds to
+			// start the fake CLI. The row keeps the config's 30 s limit, which only
+			// stops a hang; its deadline runs on fake timers.
+			const ready_by = Date.now() + 15_000;
 			while (!existsSync(ready) && Date.now() < ready_by) {
 				await wait(10);
 			}
@@ -60,7 +63,7 @@ setTimeout(() => process.exit(0), 3000);
 			vi.unstubAllEnvs();
 			rmSync(dir, { recursive: true, force: true });
 		}
-	}, 8000);
+	});
 
 	test.skipIf(process.platform !== "linux")(
 		"given an index the deadline stops with its log unflushed: should flush the log once the CLI has exited",
