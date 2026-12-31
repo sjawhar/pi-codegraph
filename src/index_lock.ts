@@ -122,7 +122,9 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 			revalidate();
 			if (mounted_file(filename)) throw new Error("the database file is a mount point");
 			const sidecar_flags = O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
-			if (mode === "rw") {
+			// Stock SQLite resolves the directory by name. Serialize with uninit
+			// until it has finished accessing the database and its journals.
+			if (mode === "rw" || !guarded) {
 				lock(anchor + "/codegraph.db.mutation", sidecar_flags, "isFile");
 				revalidate();
 			}

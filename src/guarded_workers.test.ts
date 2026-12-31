@@ -223,39 +223,40 @@ describe.skipIf(process.platform !== "linux")("legacy SQLite workers", () => {
 			return JSON.parse(run.stdout);
 		};
 		expect(status()).toMatchObject({ initialized: false });
-		const barrier = ws.barrier("AFTER_WAL_OPEN");
+		const after_open = ws.barrier("AFTER_OPEN");
+		const after_wal = ws.barrier("AFTER_WAL_OPEN");
 		const done = ws.start();
-		let held: boolean[];
-		let descriptors: number[];
-		let retirement: boolean;
+		let result: unknown;
 		try {
-			const pid = await barrier.reached(done);
+			const pid = await after_open.reached(done);
 			if (!pid)
 				throw new Error(
 					`Exited before opening SQLite: ${JSON.stringify(await done)}`,
 				);
-			make_db(join(ws.index, OVERLAY), "probe", "nodes");
+			const overlay = join(ws.index, OVERLAY);
+			make_db(overlay, "probe", "nodes");
+			expect(statSync(overlay).size).toBeGreaterThan(0);
 			shared.shared("ready", GENERATION);
 			expect(status()).toMatchObject({
 				mode: "shared",
 				state: "ready",
 				initialized: true,
 			});
-			retirement = take_retirement_locks(ws.index, ws.db);
+			expect(take_retirement_locks(ws.index, ws.db)).toBe(false);
+			expect(paths.map(take_exclusive)).toEqual(paths.map(() => false));
+			after_open.release();
+
+			expect(await after_wal.reached(done)).toBe(pid);
+			expect(take_retirement_locks(ws.index, ws.db)).toBe(false);
 			expect(identities()).toEqual(original);
-			descriptors = original.map(({ dev, ino }) =>
-				database_descriptors(pid, dev, ino),
-			);
-			held = paths.map(take_exclusive);
+			expect(
+				original.map(({ dev, ino }) => database_descriptors(pid, dev, ino)),
+			).toEqual([1, 1, 1]);
 		} finally {
-			barrier.release();
+			after_open.release();
+			after_wal.release();
+			result = await done;
 		}
-		const result = await done;
-		expect({ retirement, held, descriptors }).toEqual({
-			retirement: false,
-			held: paths.map(() => false),
-			descriptors: [1, 1, 1],
-		});
 		expect(take_retirement_locks(ws.index, ws.db)).toBe(true);
 		expect(paths.map(take_exclusive)).toEqual(paths.map(() => true));
 		if (worker === "flush") {

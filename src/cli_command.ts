@@ -232,9 +232,25 @@ async function mise_codegraph(
 		});
 		const path = stdout.trimEnd();
 		if (!isAbsolute(path)) return undefined;
-		await access(path, constants.X_OK);
-		if ((await stat(path)).isFile() && (await realpath(path)) !== mise)
-			return path;
+		const entry = await realpath(path);
+		if (entry === mise || !(await stat(entry)).isFile()) return undefined;
+		await access(entry, constants.X_OK);
+		const activation = await exec_file(mise, ["env", "--json"], {
+			cwd,
+			env,
+			signal,
+			timeout: 2000,
+		});
+		const settings: unknown = JSON.parse(activation.stdout);
+		if (!settings || typeof settings !== "object" || Array.isArray(settings))
+			return undefined;
+		const activated = { ...env };
+		for (const [key, value] of Object.entries(settings)) {
+			if (typeof value === "string") activated[key] = value;
+			else if (value === null) delete activated[key];
+			else return undefined;
+		}
+		return { entry, env: { ...activated, NO_COLOR: "1" } };
 	} catch {
 		signal.throwIfAborted();
 		// A missing mise tool still reports the shim's own failure when run.
@@ -250,7 +266,7 @@ export async function cli_command(
 ): Promise<CliCommand> {
 	// The CLI colours its output when CI or FORCE_COLOR is set; the extension
 	// reads that output (lock refusals) and shows it as text.
-	const env = { ...caller_env, NO_COLOR: "1" };
+	let env = { ...caller_env, NO_COLOR: "1" };
 	const fallback = {
 		executable: "codegraph",
 		args,
@@ -262,11 +278,15 @@ export async function cli_command(
 	if (!command) return fallback;
 	let entry = await realpath(command);
 	if (basename(entry) === "mise") {
-		command = (await mise_codegraph(entry, cwd, env, signal)) ?? command;
-		entry = await realpath(command);
+		const resolved = await mise_codegraph(entry, cwd, env, signal);
+		if (resolved) {
+			command = entry = resolved.entry;
+			env = resolved.env;
+		}
 	}
 	const on_path = {
 		...fallback,
+		env,
 		executable: command,
 		resolved_path: entry,
 	};

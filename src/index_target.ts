@@ -441,7 +441,7 @@ export async function prepare_index_target(
 			args: local,
 			directory,
 			alias,
-			env: { ...process.env, CODEGRAPH_DIR: name },
+			env: { ...(command?.env ?? process.env), CODEGRAPH_DIR: name },
 		};
 	}
 	// init and an explicitly targeted index rebuild do not use the CLI's ancestor fallback.
@@ -452,6 +452,13 @@ export async function prepare_index_target(
 		signal.throwIfAborted();
 		const directory = join(root, await default_directory(root));
 		if (exact) return { args, directory };
+		if (
+			process.platform === "linux" &&
+			(await optional_stat(join(directory, RETIREMENT_MARKER)))
+		) {
+			directories.push(directory);
+			continue;
+		}
 		const db = await optional_stat(join(directory, INDEX_DATABASE), true);
 		if (db?.isFile() && db.size >= 100) directories.push(directory);
 	}

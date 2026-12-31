@@ -7,6 +7,7 @@ import {
 	openSync,
 	rmSync,
 	symlinkSync,
+	unlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -15,6 +16,7 @@ import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { install_test_cli } from "../test/guarded_cli_fixture";
+import { linked_checkout } from "../test/shared_index_fixture";
 import { cli_command } from "./cli_command";
 import { prepare_index_target } from "./index_target";
 import { run_codegraph } from "./run";
@@ -50,6 +52,10 @@ function mise_shim(dir: string) {
 		mise,
 		`#!${process.execPath}
 const fs = require("node:fs");
+if (process.argv[2] === "env" && process.argv[3] === "--json") {
+  console.log(fs.readFileSync("selected-env", "utf8"));
+  process.exit(0);
+}
 if (process.argv[2] !== "which" || process.argv[3] !== "codegraph") process.exit(43);
 const path = fs.readFileSync("selected-cli", "utf8");
 if (path.length === 0) process.exit(44);
@@ -62,6 +68,7 @@ console.log(path);
 	vi.stubEnv("PATH", `${shims}${delimiter}${process.env.PATH ?? ""}`);
 	const selection = join(dir, "selected-cli");
 	writeFileSync(selection, join(dir, "bundle", "bin", "codegraph"));
+	writeFileSync(join(dir, "selected-env"), "{}");
 	return { shim, selection };
 }
 
@@ -132,6 +139,12 @@ describe.skipIf(process.platform !== "linux")(
 				lock: "database inode",
 				guarded: false,
 			},
+			{
+				database: "stock index",
+				symlink: false,
+				lock: "mutation sidecar",
+				guarded: false,
+			},
 		])("given retirement holds only the $lock of a nested database at its $database: should leave its schema unknown until the lock is released", async ({
 			symlink,
 			lock,
@@ -153,13 +166,18 @@ describe.skipIf(process.platform !== "linux")(
 			fixture_db(join(outer_index, "codegraph.db"));
 			const args = ["unlock", nested];
 			const signal = new AbortController().signal;
-			const fd =
-				lock === "sidecar"
-					? openSync(`${physical_db}.flock`, "a")
-					: openSync(
-							lock === "index directory" ? dirname(physical_db) : physical_db,
-							"r",
-						);
+			const sidecar =
+				lock === "mutation sidecar"
+					? ".mutation"
+					: lock === "sidecar"
+						? ".flock"
+						: undefined;
+			const fd = sidecar
+				? openSync(`${physical_db}${sidecar}`, "a")
+				: openSync(
+						lock === "index directory" ? dirname(physical_db) : physical_db,
+						"r",
+					);
 			try {
 				const held = spawnSync("flock", ["-xn", "3"], {
 					stdio: ["ignore", "ignore", "pipe", fd],
@@ -254,25 +272,139 @@ describe.skipIf(process.platform !== "linux")(
 			);
 		});
 
-		test("given mise changes the selected tool after a stock readiness check: should run the action with the CLI that answered the check", async () => {
-			const dir = fake_cli(`
+		test.each([
+			{ change: "selection" },
+			{ change: "target symlink" },
+		])("given a change to mise's $change after a stock readiness check: should run the action with the CLI that answered the check", async ({
+			change,
+		}) => {
+			const primary = `
 if (process.argv[2] === "status") {
-  require("node:fs").renameSync("next-cli", "selected-cli");
+  require("node:fs").renameSync("next-cli", ${JSON.stringify(change === "selection" ? "selected-cli" : "selected-link")});
   console.log(JSON.stringify({ initialized: true }));
 } else console.log("answer from the original CLI");
-`);
+`;
+			const dir = fake_cli(primary);
 			const alternate = install_test_cli(
 				join(dir, "alternate"),
 				'console.log("answer from the alternate CLI");',
 			);
-			mise_shim(dir);
-			writeFileSync(join(dir, "next-cli"), alternate);
+			// A symlink to these launchers can execute the selected script from any directory.
+			writeFileSync(
+				join(dir, "bundle", "bin", "codegraph"),
+				`#!${process.execPath}\n${primary}`,
+			);
+			writeFileSync(
+				alternate,
+				`#!${process.execPath}\nconsole.log("answer from the alternate CLI");`,
+			);
+			const { selection } = mise_shim(dir);
+			if (change === "selection") {
+				writeFileSync(join(dir, "next-cli"), alternate);
+			} else {
+				const selected_link = join(dir, "selected-link");
+				symlinkSync(join(dir, "bundle", "bin", "codegraph"), selected_link);
+				writeFileSync(selection, selected_link);
+				symlinkSync(alternate, join(dir, "next-cli"));
+			}
 			vi.stubEnv("CODEGRAPH_SHARED_CONFIG", join(dir, "shared.json"));
 			const result = await run_codegraph(
 				["query", "symbol", "--path", dir],
 				dir,
 			);
 			expect(result.stdout_head.trim()).toBe("answer from the original CLI");
+		});
+
+		test("given a mise shim with checkout environment variables: should pass them to the selected CLI", async () => {
+			const dir = fake_cli(
+				'console.log(process.env.CODEGRAPH_DIR ?? "missing directory");',
+			);
+			mise_shim(dir);
+			writeFileSync(
+				join(dir, "selected-env"),
+				JSON.stringify({ CODEGRAPH_DIR: "nested-index" }),
+			);
+			const result = await run_codegraph(
+				["query", "symbol", "--path", dir],
+				dir,
+			);
+			expect(result.stdout_head.trim()).toBe("nested-index");
+		});
+
+		test.each([
+			{ runtime: "missing from PATH" },
+			{ runtime: "without SQLite" },
+		])("given the CLI's Node is $runtime: should still use SQLite to select the initialized parent", async ({
+			runtime,
+		}) => {
+			const dir = fake_cli(CLI, false);
+			if (runtime === "missing from PATH") {
+				const flock = spawnSync("sh", ["-c", "command -v flock"], {
+					encoding: "utf8",
+				});
+				expect(flock.status, flock.stderr).toBe(0);
+				symlinkSync(flock.stdout.trim(), join(dir, "flock"));
+				writeFileSync(join(dir, "codegraph"), "#!/bin/sh\nexit 0\n", {
+					mode: 0o700,
+				});
+				vi.stubEnv("PATH", dir);
+			} else {
+				const node = join(dir, "bundle", "node");
+				unlinkSync(node);
+				writeFileSync(
+					node,
+					`#!/bin/sh\nexec "${process.execPath}" --no-experimental-sqlite "$@"\n`,
+					{ mode: 0o700 },
+				);
+			}
+			const nested = join(dir, "nested");
+			const parent_index = join(dir, ".codegraph");
+			mkdirSync(join(nested, ".codegraph"), { recursive: true });
+			mkdirSync(parent_index);
+			fixture_db(join(nested, ".codegraph", "codegraph.db"), "other");
+			fixture_db(join(parent_index, "codegraph.db"));
+			const signal = new AbortController().signal;
+			expect(
+				(await prepare_index_target(["unlock", nested], dir, signal)).directory,
+			).toBe(parent_index);
+		});
+
+		test("given a nearer pending retirement with no main database: should leave the initialized ancestor lock in place", async () => {
+			const dir = fake_cli(CLI);
+			const nested = join(dir, "nested");
+			const inner_index = join(nested, ".codegraph");
+			const parent_index = join(dir, ".codegraph");
+			mkdirSync(inner_index, { recursive: true });
+			mkdirSync(parent_index);
+			writeFileSync(join(inner_index, "codegraph.db.retirement"), "");
+			fixture_db(join(parent_index, "codegraph.db"));
+			const lock = join(parent_index, "codegraph.lock");
+			writeFileSync(lock, "2147483647");
+			utimesSync(lock, 1, 1);
+			const result = await run_codegraph(["unlock", nested], dir);
+			expect(result.exit_code).toBe(0);
+			expect(existsSync(lock)).toBe(true);
+		});
+
+		test("given a stock linked-worktree alias: should add its index directory to the resolved CLI environment", async () => {
+			const dir = fake_cli(`
+if (process.argv[2] === "status") console.log(JSON.stringify({ initialized: true }));
+else console.log(JSON.stringify({ index: process.env.CODEGRAPH_DIR, no_color: process.env.NO_COLOR }));
+`);
+			const root = join(dir, "worktree");
+			linked_checkout(dir, root);
+			mkdirSync(join(root, ".codegraph"));
+			fixture_db(join(root, ".codegraph", "codegraph.db"));
+			vi.stubEnv("CODEGRAPH_SHARED_CONFIG", join(dir, "shared.json"));
+			vi.stubEnv("NO_COLOR", undefined);
+			const result = await run_codegraph(
+				["query", "symbol", "--path", root],
+				dir,
+			);
+			expect(JSON.parse(result.stdout_head)).toEqual({
+				index: ".codegraph",
+				no_color: "1",
+			});
 		});
 	},
 );

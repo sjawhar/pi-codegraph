@@ -9,6 +9,7 @@ export const SCHEMA_SELECT =
 const exec_file = promisify(execFile);
 const SCHEMA_PROBE_SCRIPT = `
 const { join } = require("node:path");
+require("node:sqlite");
 ${LEGACY_INDEX_LOCK_SCRIPT}
 const [extension, database, ...directories] = process.argv.slice(1);
 const selected = directories.find((directory) => {
@@ -41,12 +42,13 @@ export async function probe_schema_on_linux(
 			["-e", SCHEMA_PROBE_SCRIPT, extension, database_name, ...directories],
 			{ cwd, env, signal, killSignal: "SIGKILL" },
 		);
+	const fallback_runtime = process.versions.bun ? "node" : process.execPath;
 	const { stdout } = sqlite
 		? await run(sqlite.runtime, sqlite.extension).catch(() => {
 				signal.throwIfAborted();
-				return run("node", "");
+				return run(fallback_runtime, "");
 			})
-		: await run("node", "");
+		: await run(fallback_runtime, "");
 	return JSON.parse(stdout);
 }
 
