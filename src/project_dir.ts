@@ -1,5 +1,5 @@
-import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 
 /** The directory an init or index runs in, with its identity when the call began. */
 export type ProjectDir = { path: string; dev: number; ino: number };
@@ -37,22 +37,32 @@ export function project_dir(
 
 /**
  * Just before the CLI starts: a refusal unless each path still names the
- * directory it named when the call began. A call can wait up to 15 minutes for
- * the pod's build lock, and another process can move or remove a directory
- * meanwhile; the CLI would then create a new one at the path. The runner
- * passes the directory of the call and the one the CLI's own arguments name,
- * which for a linked worktree is its physical root or an alias of it, and
- * calls this with nothing to await between it and the spawn.
+ * directory it named when the runner read it, and the call's directory, as
+ * the kernel resolves it now, is the CLI's directory or lies below it. A call
+ * can wait up to 15 minutes for the pod's build lock, and another process can
+ * move or remove a directory meanwhile; the CLI would then create a new one
+ * at the path. For a linked worktree the CLI's directory is the worktree's
+ * physical root, or an alias of it, which the runner reads only once it has
+ * prepared the CLI's arguments: a move during that preparation, with another
+ * directory put at the old path, keeps both identities and fails only the
+ * last test. The runner calls this with nothing to await between it and the
+ * spawn.
  */
 export function project_dir_changed(
 	action: string,
-	...dirs: readonly (ProjectDir | undefined)[]
+	project: ProjectDir | undefined,
+	cli?: ProjectDir,
 ): string | undefined {
-	for (const dir of dirs) {
+	for (const dir of [project, cli]) {
 		if (!dir) continue;
 		const now = directory_identity(dir.path);
 		if (now?.dev === dir.dev && now.ino === dir.ino) continue;
 		return `CodeGraph did not run ${action}: ${dir.path} is no longer the directory this ${action} began with; another process moved or removed it while the call waited.`;
 	}
-	return undefined;
+	if (!project || !cli) return undefined;
+	try {
+		const below = relative(realpathSync(cli.path), realpathSync(project.path));
+		if (!isAbsolute(below) && !/^\.\.(?:[/\\]|$)/.test(below)) return undefined;
+	} catch {}
+	return `CodeGraph did not run ${action}: ${project.path} no longer lies in ${cli.path}, the directory the CLI would build in; another process moved a directory while the call waited.`;
 }
