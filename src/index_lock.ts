@@ -9,32 +9,92 @@ export const POLL_MS = 150;
 const EMPTY_LOCK_GRACE_MS = 10_000;
 const PID_REUSE_TOLERANCE_MS = 5000;
 
-/** Linux retirement lock used by the WAL and schema-probe workers. */
+/**
+ * Linux retirement lock used by the WAL and schema-probe workers.
+ * `with_legacy_index_lock(db, use, on_unavailable)` takes shared `flock`s on
+ * the canonical index directory, the sidecar and the database inode, in that
+ * order, and checks after each lock that every path still names the held
+ * entry. `use(filename, changed)` opens SQLite on the canonical filename and
+ * calls `changed()` once SQLite has opened it, before the first read. A busy
+ * lock, a retirement marker or a changed entry calls `on_unavailable(why)`.
+ */
 export const LEGACY_INDEX_LOCK_SCRIPT = `
-const with_legacy_index_lock = (db, use, on_busy) => {
-	if (process.platform !== "linux") return use();
+const with_legacy_index_lock = (db, use, on_unavailable) => {
+	if (process.platform !== "linux") return use(db, () => undefined);
 	const fs = require("node:fs");
+	const { dirname } = require("node:path");
 	const { spawnSync } = require("node:child_process");
-	const lock_path = db + ".flock";
-	const { O_CREAT, O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-	// A substituted FIFO must not block before the file type check.
-	const fd = fs.openSync(lock_path, O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0o600);
-	try {
-		if (!fs.fstatSync(fd).isFile()) throw new Error("Unsafe index lock: " + lock_path);
+	const { O_CREAT, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = fs.constants;
+	const CHANGED = ["ENOENT", "ENOTDIR", "ELOOP"];
+	const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
+	const entry = (name) => {
+		try {
+			return fs.lstatSync(name, { bigint: true });
+		} catch (error) {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		}
+	};
+	const held = [];
+	let filename;
+	// Fresh lookups against the live descriptors: why the open is refused, or undefined.
+	const check = () => {
+		for (const { name, st, selected } of held) {
+			const now = entry(name);
+			if (!now || !same(now, st) || (selected && !same(st, selected))) return name + " changed while it was locked";
+			if (name === filename && now.nlink !== 1n) return filename + " has another link";
+		}
+		if (entry("/proc/self/fd/" + held[0].fd + "/codegraph.db.retirement")) return "a retirement of the database is pending";
+		if (fs.realpathSync(db) !== filename) return db + " names another file now";
+		return undefined;
+	};
+	const refused = (error) => {
+		if (!CHANGED.includes(error && error.code)) throw error;
+		return (error.path || db) + " is missing or replaced";
+	};
+	const lock = (name, flags, kind, selected) => {
+		// A substituted FIFO must not block before the file type check.
+		const fd = fs.openSync(name, flags, 0o600);
+		const st = fs.fstatSync(fd, { bigint: true });
+		held.push({ name, fd, st, selected });
+		if (!st[kind]()) return "Unsafe index lock: " + name;
 		// flock locks the inherited open file description. Our descriptor
 		// keeps the lock held until the SQLite connection closes.
 		const busy = 75;
-		const lock = spawnSync("flock", ["-sn", "-E", String(busy), "3"], {
+		const result = spawnSync("flock", ["-sn", "-E", String(busy), "3"], {
 			stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8",
 		});
-		if (lock.error) throw lock.error;
-		if (lock.status === busy) return on_busy();
-		if (lock.status !== 0) {
-			throw new Error("Could not lock " + lock_path + ": " + (lock.stderr?.trim() || "flock failed"));
+		if (result.error) throw result.error;
+		if (result.status === busy) return "the retirement lock is held";
+		if (result.status !== 0) {
+			throw new Error("Could not lock " + name + ": " + (result.stderr?.trim() || "flock failed"));
 		}
-		return use();
+		return check();
+	};
+	try {
+		let why;
+		try {
+			filename = fs.realpathSync(db);
+			const directory = dirname(filename);
+			const selected_directory = fs.statSync(directory, { bigint: true });
+			const selected_database = fs.lstatSync(filename, { bigint: true });
+			why = lock(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, "isDirectory", selected_directory) ??
+				lock(filename + ".flock", O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK, "isFile") ??
+				lock(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, "isFile", selected_database);
+		} catch (error) {
+			why = refused(error);
+		}
+		if (why) return on_unavailable(why);
+		return use(filename, () => {
+			try {
+				return check();
+			} catch (error) {
+				return refused(error);
+			}
+		});
 	} finally {
-		fs.closeSync(fd);
+		// SQLite has closed: release the database, then the sidecar, then the directory.
+		for (const { fd } of held.reverse()) fs.closeSync(fd);
 	}
 };
 `;

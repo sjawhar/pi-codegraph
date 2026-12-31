@@ -155,7 +155,6 @@ function initialized_directory(
 		const worker = new Worker(
 			`
 			const { parentPort, workerData } = require("node:worker_threads");
-			const { realpathSync } = require("node:fs");
 			const { DatabaseSync } = require("node:sqlite");
 			const { join } = require("node:path");
 			${LEGACY_INDEX_LOCK_SCRIPT}
@@ -165,11 +164,11 @@ function initialized_directory(
 				if (is_cancelled()) return false;
 				try {
 					const path = join(directory, ${JSON.stringify(INDEX_DATABASE)});
-					const filename = process.platform === "linux" ? realpathSync(path) : path;
-					return with_legacy_index_lock(filename, () => {
+					return with_legacy_index_lock(path, (filename, changed) => {
 						if (is_cancelled()) return false;
 						const db = new DatabaseSync(filename, { readOnly: true });
 						try {
+							if (changed()) return true;
 							return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get());
 						} finally {
 							db.close();

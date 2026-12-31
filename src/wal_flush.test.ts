@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
 import {
@@ -92,13 +92,13 @@ const flush = (
 	target: { db: string; dev: string; ino: string; log: string },
 	floor = WAL_FLOOR_BYTES,
 	hold_wait_ms = 0,
-	options: { retirement_lock?: boolean } = {},
+	options: { held_exclusively?: string } = {},
 ) =>
 	spawnSync(
-		options.retirement_lock ? "flock" : process.execPath,
+		options.held_exclusively ? "flock" : process.execPath,
 		[
-			...(options.retirement_lock
-				? ["-xno", `${target.db}.flock`, process.execPath]
+			...(options.held_exclusively
+				? ["-xno", options.held_exclusively, process.execPath]
 				: []),
 			"-e",
 			WAL_FLUSH_SCRIPT,
@@ -178,16 +178,30 @@ describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
 		}
 	}, 15000);
 
-	test("given retirement holds the exclusive lock: should leave the WAL until the lock is released", () => {
+	// Retirement holds each lock of the contract alone: any one of them must stop the flush.
+	test.each([
+		{ lock: "sidecar", held: (db: string) => `${db}.flock` },
+		{ lock: "index directory", held: (db: string) => dirname(db) },
+		{ lock: "database inode", held: (db: string) => db },
+	])("given retirement holds only the $lock exclusively: should leave the WAL and say why until the lock is released", ({
+		held,
+	}) => {
 		const ws = make_workspace();
 		try {
 			const before = wal_bytes(ws.db);
 			expect(before).toBeGreaterThan(WAL_FLOOR_BYTES);
 			expect(
-				flush(ws, WAL_FLOOR_BYTES, 0, { retirement_lock: true }).status,
+				flush(ws, WAL_FLOOR_BYTES, 0, { held_exclusively: held(ws.db) }).status,
 			).toBe(0);
-			expect(records(ws.log).map((r) => r.flush)).toEqual(["skipped"]);
-			expect(wal_bytes(ws.db)).toBe(before);
+			expect({
+				wal: wal_bytes(ws.db),
+				records: records(ws.log),
+			}).toMatchObject({
+				wal: before,
+				records: [
+					{ flush: "skipped", why: expect.stringMatching(/retirement lock/) },
+				],
+			});
 			expect(flush(ws).status).toBe(0);
 			expect(records(ws.log).map((r) => r.flush)).toEqual([
 				"skipped",

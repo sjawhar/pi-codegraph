@@ -89,7 +89,7 @@ const write_run_holds = () =>
 		const cli = argv.findIndex((arg) => arg.endsWith("/codegraph.js") || arg.endsWith("/codegraph"));
 		return cli >= 0 && WRITE_ACTIONS.includes(argv[cli + 1]) && holds_database(pid);
 	});
-const checkpoint = (before) => {
+const checkpoint = (before, filename = db, changed = () => undefined) => {
 	// A rebuild or retirement can replace the file while we wait.
 	let st;
 	try {
@@ -102,8 +102,11 @@ const checkpoint = (before) => {
 	}
 	const { DatabaseSync } = require("node:sqlite");
 	const started = Date.now();
-	const con = new DatabaseSync(db);
+	const con = new DatabaseSync(filename);
 	try {
+		// SQLite reads nothing until the first statement: the path must still name the locked file.
+		const why = changed();
+		if (why) return record({ flush: "skipped", why, wal_before: before });
 		// PASSIVE copies frames without waiting for the writer lock. Keep the subsequent
 		// TRUNCATE wait below CodeGraph's 5-second writer busy timeout.
 		const passive = con.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
@@ -146,8 +149,8 @@ const main = async () => {
 	}
 	if (path.basename(db) !== ${JSON.stringify(INDEX_DATABASE)}) return checkpoint(before);
 
-	return with_legacy_index_lock(db, () => checkpoint(before), () =>
-		record({ flush: "skipped", why: "the retirement lock is held", wal_before: before }),
+	return with_legacy_index_lock(db, (filename, changed) => checkpoint(before, filename, changed), (why) =>
+		record({ flush: "skipped", why, wal_before: before }),
 	);
 };
 main().catch((err) => record({ flush: "failed", error: String((err && err.message) || err) }));

@@ -194,11 +194,17 @@ describe.skipIf(process.platform !== "linux")(
 			});
 		}, 8000);
 
+		// Retirement holds each lock of the contract alone: any one of them must leave the schema unknown.
 		test.each([
-			{ database: "regular file", symlink: false },
-			{ database: "symlink target", symlink: true },
-		])("given a nested database locked for retirement at its $database: should leave its schema unknown until the lock is released", async ({
+			{ database: "regular file", symlink: false, lock: "sidecar" },
+			{ database: "symlink target", symlink: true, lock: "sidecar" },
+			{ database: "regular file", symlink: false, lock: "index directory" },
+			{ database: "symlink target", symlink: true, lock: "index directory" },
+			{ database: "regular file", symlink: false, lock: "database inode" },
+			{ database: "symlink target", symlink: true, lock: "database inode" },
+		])("given retirement holds only the $lock of a nested database at its $database: should leave its schema unknown until the lock is released", async ({
 			symlink,
+			lock,
 		}) => {
 			const dir = fake_cli(CLI);
 			const nested = join(dir, "nested");
@@ -216,12 +222,18 @@ describe.skipIf(process.platform !== "linux")(
 			fixture_db(join(outer_index, "codegraph.db"));
 			const args = ["unlock", nested];
 			const signal = new AbortController().signal;
-			const fd = openSync(`${physical_db}.flock`, "a");
+			const fd =
+				lock === "sidecar"
+					? openSync(`${physical_db}.flock`, "a")
+					: openSync(
+							lock === "index directory" ? dirname(physical_db) : physical_db,
+							"r",
+						);
 			try {
-				const lock = spawnSync("flock", ["-xn", "3"], {
+				const held = spawnSync("flock", ["-xn", "3"], {
 					stdio: ["ignore", "ignore", "pipe", fd],
 				});
-				expect(lock.status).toBe(0);
+				expect(held.status).toBe(0);
 				expect((await prepare_index_target(args, dir, signal)).directory).toBe(
 					inner_index,
 				);
@@ -231,7 +243,7 @@ describe.skipIf(process.platform !== "linux")(
 			expect((await prepare_index_target(args, dir, signal)).directory).toBe(
 				outer_index,
 			);
-		});
+		}, 10000);
 
 		test("given fast and progressing readers and a live sync: should let both answer", async () => {
 			const dir = fake_cli(CLI);
@@ -541,6 +553,6 @@ setTimeout(()=>console.log(shown.slice(15)), 30);`);
 				dir,
 			);
 			expect(result.stdout_head.trim()).toBe(nested);
-		});
+		}, 10000);
 	},
 );
