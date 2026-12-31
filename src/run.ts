@@ -86,7 +86,8 @@ const RANDOM_BYTES_LENGTH = 4;
  * A failed CLI launch returns a result carrying its diagnostic.
  *
  * A full build (`index`, or `init` of an uninitialized index) first passes the
- * pod's build gate: one full build per pod, and only with memory for it.
+ * pod's build gate: one full build per pod, and only with memory for it. A
+ * shared checkout's `init --base`, which builds only its overlay, does not.
  *
  * @param args - CLI arguments (first element is the codegraph subcommand).
  * @param cwd - Working directory. Defaults to `process.cwd()`.
@@ -305,8 +306,20 @@ const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 			if (background.signal.aborted) return;
 			// Every init queues for the lock, an init of a project that has an
 			// index too: another session's uninit or index can remove that index
-			// before this CLI looks, and the CLI then builds it in full.
-			if (directory && (action === "index" || action === "init")) {
+			// before this CLI looks, and the CLI then builds it in full. A shared
+			// checkout's `init --base` builds only its overlay on the base: fork
+			// 7a448473 runInit (src/bin/codegraph.ts 1085-1095) gives a listed
+			// checkout to initShared, and refuses `--base` for any other checkout
+			// before it builds. So that init does not pass the gate.
+			const overlay_init =
+				action === "init" &&
+				options.checkout_root !== undefined &&
+				args.includes("--base");
+			if (
+				directory &&
+				(action === "index" || action === "init") &&
+				!overlay_init
+			) {
 				const entered = await enter_build_gate(
 					{
 						action,
