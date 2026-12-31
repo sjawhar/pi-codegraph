@@ -1,13 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestProject } from "vitest/node";
@@ -55,41 +48,34 @@ function download(url: string, file: string, sha256: string) {
 
 export function setup(project: TestProject) {
 	if (process.platform !== "linux") return;
-	const key = createHash("sha256")
-		.update(JSON.stringify([SOURCE_HASH, HEADERS_HASH, process.arch, FLAGS]))
-		.digest("hex");
-	const cache = join(tmpdir(), `pi-codegraph-test-vfs-${process.getuid?.()}`);
-	mkdirSync(cache, { recursive: true, mode: 0o700 });
-	const extension = join(cache, `${key}.so`);
-	if (!existsSync(extension)) {
-		const work = mkdtempSync(join(cache, "build-"));
-		try {
-			const source = join(work, "fts-scorer.c");
-			const archive = join(work, "sqlite-amalgamation-3500400.zip");
-			download(
-				`https://raw.githubusercontent.com/sjawhar/codegraph/${FORK_REV}/src/db/fts-scorer.c`,
-				source,
-				SOURCE_HASH,
-			);
-			download(
-				"https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip",
-				archive,
-				HEADERS_HASH,
-			);
-			execFileSync("unzip", [
-				"-jq",
-				archive,
-				"*/sqlite3.h",
-				"*/sqlite3ext.h",
-				"-d",
-				work,
-			]);
-			const build = join(work, "codegraph-fts-scorer.so");
-			execFileSync("cc", [...FLAGS, "-I", work, source, "-lm", "-o", build]);
-			renameSync(build, extension);
-		} finally {
-			rmSync(work, { recursive: true, force: true });
-		}
+	const work = mkdtempSync(join(tmpdir(), "pi-codegraph-test-vfs-"));
+	try {
+		const source = join(work, "fts-scorer.c");
+		const archive = join(work, "sqlite-amalgamation-3500400.zip");
+		download(
+			`https://raw.githubusercontent.com/sjawhar/codegraph/${FORK_REV}/src/db/fts-scorer.c`,
+			source,
+			SOURCE_HASH,
+		);
+		download(
+			"https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip",
+			archive,
+			HEADERS_HASH,
+		);
+		execFileSync("unzip", [
+			"-jq",
+			archive,
+			"*/sqlite3.h",
+			"*/sqlite3ext.h",
+			"-d",
+			work,
+		]);
+		const extension = join(work, "codegraph-fts-scorer.so");
+		execFileSync("cc", [...FLAGS, "-I", work, source, "-lm", "-o", extension]);
+		project.provide("guarded_vfs", extension);
+	} catch (error) {
+		rmSync(work, { recursive: true, force: true });
+		throw error;
 	}
-	project.provide("guarded_vfs", extension);
+	return () => rmSync(work, { recursive: true, force: true });
 }
