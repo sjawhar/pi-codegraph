@@ -10,7 +10,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
@@ -251,11 +251,17 @@ process.kill(process.pid, "SIGKILL");
 			expect(writer.signal).toBe("SIGKILL");
 			const started = performance.now();
 			flush(ws, 0);
-			expect(performance.now() - started).toBeLessThan(4500);
-			expect(records(ws.log)[0]).toMatchObject({
-				flush: "checkpoint",
-				busy: 1,
-			});
+			const wall = Math.round(performance.now() - started);
+			const record = records(ws.log)[0];
+			expect(record).toMatchObject({ flush: "checkpoint", busy: 1 });
+			// The product's promise: the checkpoint, timed by the script from its
+			// open of the database, ends before a writer's 5 s busy timeout. The
+			// start of the script's process is not part of it; a loaded pod can
+			// stretch that by seconds.
+			expect(
+				record?.ms,
+				`the checkpoint took ${record?.ms} ms, and the flush process ${wall} ms, at a 1-minute load average of ${loadavg()[0]?.toFixed(1)}`,
+			).toBeLessThan(4500);
 		} finally {
 			reader.kill("SIGKILL");
 			rmSync(ws.dir, { recursive: true, force: true });

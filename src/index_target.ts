@@ -186,6 +186,16 @@ function initialized_directory(
 	});
 }
 
+/** True when `directory` holds a database with CodeGraph's schema, or one it cannot read. */
+export async function index_initialized(
+	directory: string,
+	signal: AbortSignal,
+) {
+	if (!(await optional_stat(join(directory, DATABASE), true))?.isFile())
+		return false;
+	return (await initialized_directory([directory], signal)) !== undefined;
+}
+
 async function assert_local_data(directory: string, signal: AbortSignal) {
 	const data = await optional_stat(directory);
 	if (!data) return false;

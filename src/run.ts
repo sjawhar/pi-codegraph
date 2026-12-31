@@ -10,9 +10,10 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as wait } from "node:timers/promises";
+import { type BuildGate, enter_build_gate } from "./build_gate";
 import { cli_command } from "./cli_command";
 import {
 	busy_message,
@@ -28,6 +29,7 @@ import {
 } from "./index_lock";
 import {
 	type IndexAlias,
+	index_initialized,
 	prepare_index_target,
 	refuse_ancestor_index,
 	remove_index_alias,
@@ -39,6 +41,7 @@ import {
 	reader_progress,
 	signal_descendants,
 } from "./process_tree";
+import { project_dir, project_dir_changed } from "./project_dir";
 import {
 	type FlushTarget,
 	find_flush_target,
@@ -52,6 +55,9 @@ export type RunnerResult = {
 	exit_code: number;
 	temp_file_path: string;
 };
+
+/** Receives a line the tool shows while the action waits or works. */
+export type ProgressReport = (text: string) => void;
 
 const READ_DEADLINE_MS = 10 * 60_000;
 const INDEX_DEADLINE_MS = 30 * 60_000;
@@ -72,18 +78,23 @@ const RANDOM_BYTES_LENGTH = 4;
  * Captures full stdout and stderr to a unique temp file under `os.tmpdir()` and
  * accumulates a bounded in-memory stdout head for the returned text.
  *
+ * A full build (`index`, or `init` of an uninitialized index) first passes the
+ * pod's build gate: one full build per pod, and only with memory for it.
+ *
  * On spawn failure (binary missing), resolves with descriptive text and
  * an empty temp_file_path so callers never see a thrown error.
  *
  * @param args - CLI arguments (first element is the codegraph subcommand).
  * @param cwd - Working directory. Defaults to `process.cwd()`.
  * @param signal - Abort signal used to stop an in-flight CodeGraph process.
+ * @param report - Receives the lines a waiting full build shows.
  * @returns Promise resolving to structured runner result.
  */
 export const run_codegraph = (
 	args: readonly string[],
 	cwd?: string,
 	signal?: AbortSignal,
+	report?: ProgressReport,
 ): Promise<RunnerResult> =>
 	new Promise<RunnerResult>((resolve) => {
 		const action = args[0] ?? "unknown";
@@ -94,6 +105,7 @@ export const run_codegraph = (
 		let child: ChildProcess | undefined;
 		let file_stream: WriteStream | undefined;
 		let alias: IndexAlias | undefined;
+		let gate: BuildGate | undefined;
 		let stdout_head = "";
 		let stderr = "";
 		let activity = 0;
@@ -102,6 +114,7 @@ export const run_codegraph = (
 		let flush_target: FlushTarget | undefined;
 		let known_children: ProcessIdentity[] = [];
 		let settled = false;
+		let run_done: Promise<void> | undefined;
 
 		const finish = (result: RunnerResult): void => {
 			if (settled) return;
@@ -118,6 +131,12 @@ export const run_codegraph = (
 					result.stdout_head += `\nCodeGraph may still use its temporary worktree path: ${alias.temporary}`;
 				}
 			}
+			gate?.release();
+			const notes = [...(gate?.notes ?? [])];
+			const replaced = gate?.replaced();
+			if (replaced) notes.unshift(replaced);
+			if (notes.length)
+				result.stdout_head = `${notes.join("\n")}\n${result.stdout_head}`;
 			resolve(result);
 		};
 		const failed = (message: string): RunnerResult => ({
@@ -160,7 +179,15 @@ export const run_codegraph = (
 			stop_message = message;
 			background.abort();
 			if (!child) {
-				finish(failed(message));
+				if (!run_done) {
+					finish(failed(message));
+					return;
+				}
+				// Before the CLI starts, the build gate may hold the lock: once
+				// cancelled, it kills and reaps its flock(1) and closes its
+				// descriptor. The answer waits for that, up to STOP_GRACE_MS.
+				force_stop = setTimeout(() => finish(failed(message)), STOP_GRACE_MS);
+				void run_done.then(() => finish(failed(message)));
 				return;
 			}
 			force_stop = setTimeout(() => {
@@ -202,6 +229,9 @@ export const run_codegraph = (
 		}
 
 		const run = async () => {
+			const project = project_dir(args, working_dir);
+			if (project && "refused" in project)
+				return finish(failed(project.refused));
 			const target = await prepare_index_target(
 				args,
 				working_dir,
@@ -212,6 +242,10 @@ export const run_codegraph = (
 				if (alias) void remove_index_alias(alias).catch(() => undefined);
 				return;
 			}
+			// A linked worktree's CLI path: its physical root or an alias of it.
+			const cli_dir = project_dir(target.args, working_dir);
+			if (cli_dir && "refused" in cli_dir)
+				return finish(failed(cli_dir.refused));
 			const directory = target.directory;
 			if (action === "unlock" && !directory) {
 				finish(failed("CodeGraph index is not initialized in this project."));
@@ -251,6 +285,31 @@ export const run_codegraph = (
 				}
 			}
 			if (background.signal.aborted) return;
+			// Every init queues for the lock, an init of a project that has an
+			// index too: another session's uninit or index can remove that index
+			// before this CLI looks, and the CLI then builds it in full.
+			if (directory && (action === "index" || action === "init")) {
+				const entered = await enter_build_gate(
+					{
+						action,
+						root: dirname(directory),
+						needs_memory: async () =>
+							action === "index" ||
+							!(await index_initialized(directory, background.signal)),
+					},
+					background.signal,
+					(text) => report?.(text),
+				);
+				if ("refused" in entered) {
+					finish(failed(entered.refused));
+					return;
+				}
+				gate = entered;
+				if (background.signal.aborted) {
+					entered.release();
+					return;
+				}
+			}
 			const quiet_write =
 				write_action &&
 				(target.args.includes("-q") || target.args.includes("--quiet"));
@@ -270,6 +329,8 @@ export const run_codegraph = (
 					background.signal,
 				);
 			if (background.signal.aborted) return;
+			const changed = project_dir_changed(action, project, cli_dir);
+			if (changed) return finish(failed(changed));
 			const temp_file_path = join(
 				tmpdir(),
 				`codegraph-${action}-${Date.now()}-${randomBytes(RANDOM_BYTES_LENGTH).toString("hex")}.txt`,
@@ -282,8 +343,13 @@ export const run_codegraph = (
 			const running = spawn(cli.executable, cli.args, {
 				cwd: working_dir,
 				env: cli.env,
-				stdio: ["ignore", "pipe", "pipe"],
+				// The CLI inherits the build lock, so it outlives a session that dies.
+				stdio:
+					gate?.fd === undefined
+						? ["ignore", "pipe", "pipe"]
+						: ["ignore", "pipe", "pipe", gate.fd],
 			});
+			gate?.hand_over(running.pid);
 			child = running;
 			const stdout_text = output_text(alias);
 			const stderr_text = output_text(alias);
@@ -393,9 +459,12 @@ export const run_codegraph = (
 				await wait(POLL_MS, undefined, { signal: background.signal });
 			}
 		};
-		void run().catch((error: unknown) => {
-			if (!background.signal.aborted) finish(failed(String(error)));
-		});
+		run_done = run().then(
+			() => undefined,
+			(error: unknown) => {
+				if (!background.signal.aborted) finish(failed(String(error)));
+			},
+		);
 	});
 
 // Keep just the suffix that could begin an alias split across two stream chunks.

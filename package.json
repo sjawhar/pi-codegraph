@@ -36,6 +36,7 @@
 	"files": [
 		"src/**/*.ts",
 		"!src/**/*.test.ts",
+		"!src/test_*.ts",
 		"README.md",
 		"LICENSE"
 	],

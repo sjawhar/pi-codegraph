@@ -1,36 +1,77 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-export async function proc_stat(pid: number) {
-	const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+function parse_stat(stat: string) {
 	// comm can contain spaces and parentheses; the other fields follow its last ')'.
 	return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
 }
 
+export async function proc_stat(pid: number) {
+	return parse_stat(await readFile(`/proc/${pid}/stat`, "utf8"));
+}
+
 export type ProcessIdentity = { readonly pid: number; readonly start: string };
+
+// Some kernels (CONFIG_PROC_CHILDREN off, as in our session pods) have no
+// /proc/PID/task/TID/children file. There, read each process's parent instead.
+async function listed_children(parent: number) {
+	const tasks = `/proc/${parent}/task`;
+	const found: number[] = [];
+	for (const thread of await readdir(tasks).catch(() => [])) {
+		const list = await readFile(join(tasks, thread, "children"), "utf8").catch(
+			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? null : ""),
+		);
+		if (list === null) return undefined;
+		for (const item of list.trim().split(" ")) found.push(Number(item));
+	}
+	return found;
+}
+
+// One synchronous pass: on a loaded pod, ~280 awaited reads one after another
+// took 0.3-0.45 s, which a reader's idle wait and a stop's listing both pay;
+// the same reads done synchronously took about 6 ms.
+function children_by_parent() {
+	const by_parent = new Map<number, number[]>();
+	let entries: string[] = [];
+	try {
+		entries = readdirSync("/proc");
+	} catch {}
+	for (const entry of entries) {
+		const pid = Number(entry);
+		if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+		let parent = Number.NaN;
+		try {
+			parent = Number(parse_stat(readFileSync(`/proc/${pid}/stat`, "utf8"))[1]);
+		} catch {
+			// The process exited after the directory was read.
+		}
+		if (!Number.isSafeInteger(parent)) continue;
+		by_parent.set(parent, [...(by_parent.get(parent) ?? []), pid]);
+	}
+	return by_parent;
+}
 
 export async function descendants(pid: number) {
 	if (process.platform !== "linux") return [];
 	const seen = new Set([pid]);
 	const children: ProcessIdentity[] = [];
-	const visit = async (parent: number) => {
-		const tasks = `/proc/${parent}/task`;
-		for (const thread of await readdir(tasks).catch(() => [])) {
-			const list = await readFile(
-				join(tasks, thread, "children"),
-				"utf8",
-			).catch(() => "");
-			for (const item of list.trim().split(" ")) {
-				const child = Number(item);
-				if (!Number.isSafeInteger(child) || child <= 0 || seen.has(child))
-					continue;
-				seen.add(child);
-				const fields = await proc_stat(child).catch(() => []);
-				const start = fields[19];
-				if (Number(fields[1]) !== parent || start === undefined) continue;
-				children.push({ pid: child, start });
-				await visit(child);
-			}
+	let scanned: Map<number, number[]> | undefined;
+	const visit = async (parent: number): Promise<void> => {
+		let list = scanned ? scanned.get(parent) : await listed_children(parent);
+		if (list === undefined && !scanned) {
+			scanned = children_by_parent();
+			list = scanned.get(parent);
+		}
+		for (const child of list ?? []) {
+			if (!Number.isSafeInteger(child) || child <= 0 || seen.has(child))
+				continue;
+			seen.add(child);
+			const fields = await proc_stat(child).catch(() => []);
+			const start = fields[19];
+			if (Number(fields[1]) !== parent || start === undefined) continue;
+			children.push({ pid: child, start });
+			await visit(child);
 		}
 	};
 	await visit(pid);
