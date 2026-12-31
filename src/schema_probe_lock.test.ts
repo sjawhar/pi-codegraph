@@ -18,7 +18,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { install_test_cli } from "../test/guarded_cli_fixture";
 import { linked_checkout } from "../test/shared_index_fixture";
-import { cli_command } from "./cli_command";
+import { call_context } from "./call_context";
 import { prepare_index_target } from "./index_target";
 import { run_codegraph } from "./run";
 
@@ -154,15 +154,17 @@ describe.skipIf(process.platform !== "linux")(
 					stdio: ["ignore", "ignore", "pipe", fd],
 				});
 				expect(held.status).toBe(0);
-				expect((await prepare_index_target(args, dir, signal)).directory).toBe(
-					inner_index,
-				);
+				const context = await call_context(args, dir, process.env, signal);
+				expect(
+					(await prepare_index_target(args, context, signal)).directory,
+				).toBe(inner_index);
 			} finally {
 				closeSync(fd);
 			}
-			expect((await prepare_index_target(args, dir, signal)).directory).toBe(
-				outer_index,
-			);
+			const context = await call_context(args, dir, process.env, signal);
+			expect(
+				(await prepare_index_target(args, context, signal)).directory,
+			).toBe(outer_index);
 		}, 10000);
 
 		test("given a stale parent lock whose PID has been reused: should clear it without running native unlock", async () => {
@@ -254,7 +256,7 @@ require("node:module").syncBuiltinESMExports();
 			const dir = fake_cli(CLI);
 			const bundle = join(dir, "bundle", "bin", "codegraph");
 			const second = install_test_cli(join(dir, "second"), "");
-			const { shim, selection } = mise_shim(dir);
+			const { selection } = mise_shim(dir);
 			const nested = join(dir, "nested");
 			const inner_index = join(nested, ".codegraph");
 			const outer_index = join(dir, ".codegraph");
@@ -263,19 +265,18 @@ require("node:module").syncBuiltinESMExports();
 			fixture_db(join(inner_index, "codegraph.db"), "other");
 			fixture_db(join(outer_index, "codegraph.db"));
 			const signal = new AbortController().signal;
+			const args = ["unlock", nested];
+			const context = () => call_context(args, dir, process.env, signal);
 			expect(
-				(await prepare_index_target(["unlock", nested], dir, signal)).directory,
+				(await prepare_index_target(args, await context(), signal)).directory,
 			).toBe(outer_index);
-			expect(
-				(await cli_command([], dir, process.env, signal)).resolved_path,
-			).toBe(bundle);
+			expect((await context()).cli?.resolved_path).toBe(bundle);
 			writeFileSync(selection, second);
-			expect(
-				(await cli_command([], dir, process.env, signal)).resolved_path,
-			).toBe(second);
+			expect((await context()).cli?.resolved_path).toBe(second);
+			// A shim whose tool mise cannot name runs nothing: never mise itself.
 			writeFileSync(selection, "");
-			expect((await cli_command([], dir, process.env, signal)).executable).toBe(
-				shim,
+			await expect(context()).rejects.toThrow(
+				`\`mise which codegraph\` failed`,
 			);
 		});
 
@@ -363,8 +364,10 @@ console.log(JSON.stringify({ initialized: true, indexPath: join(dirname(root), "
 			fixture_db(join(child, "codegraph.db"));
 			fixture_db(join(parent, "codegraph.db"));
 			const signal = new AbortController().signal;
+			const args = ["unlock", nested];
+			const context = await call_context(args, dir, process.env, signal);
 			expect(
-				(await prepare_index_target(["unlock", nested], dir, signal)).directory,
+				(await prepare_index_target(args, context, signal)).directory,
 			).toBe(parent);
 		});
 
@@ -424,14 +427,13 @@ describe("prepare_index_target()", () => {
 		fixture_db(join(inner_index, "codegraph.db"), "other");
 		fixture_db(join(outer_index, "codegraph.db"));
 
+		const args = ["unlock", nested];
+		const signal = new AbortController().signal;
+		const context = await call_context(args, dir, process.env, signal);
 		const original = process.platform;
 		Object.defineProperty(process, "platform", { value: platform });
 		try {
-			const target = await prepare_index_target(
-				["unlock", nested],
-				dir,
-				new AbortController().signal,
-			);
+			const target = await prepare_index_target(args, context, signal);
 			expect(target.directory).toBe(outer_index);
 		} finally {
 			Object.defineProperty(process, "platform", { value: original });

@@ -12,8 +12,11 @@ import {
 } from "node:path";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
+import type { FileIdentity, PinnedCli, PinnedProgram } from "./call_identity";
 
 const exec_file = promisify(execFile);
+// mise answers in milliseconds; a loaded pod can take seconds to start it.
+const MISE_TIMEOUT_MS = 10_000;
 const WASM_FLAG = "--liftoff-only";
 const NPM_ENTRY =
 	/[/\\]@colbymchenry[/\\]codegraph[/\\]dist[/\\]bin[/\\]codegraph\.js$/;
@@ -127,12 +130,18 @@ async function bundled_launcher(
 	const installed = await installed_bundle(entry, signal);
 	if (installed) return installed;
 	const platform = `${process.platform}-${process.arch}`;
-	const { version } = JSON.parse(
-		await readFile(join(dirname(entry), "package.json"), {
-			encoding: "utf8",
-			signal,
-		}),
-	) as { version?: unknown };
+	let version: unknown;
+	try {
+		({ version } = JSON.parse(
+			await readFile(join(dirname(entry), "package.json"), {
+				encoding: "utf8",
+				signal,
+			}),
+		) as { version?: unknown });
+	} catch {
+		signal.throwIfAborted();
+		// No readable version: no bundle cache to look in.
+	}
 	if (
 		typeof version === "string" &&
 		/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(version)
@@ -159,13 +168,6 @@ async function bundled_launcher(
 	);
 }
 
-export type CliCommand = {
-	readonly executable: string;
-	readonly args: readonly string[];
-	readonly env: NodeJS.ProcessEnv;
-	readonly resolved_path: string;
-};
-
 export function guarded_sqlite_extension(entry: string) {
 	const bin = dirname(entry);
 	const dist = dirname(bin);
@@ -190,129 +192,214 @@ async function has_node_shebang(entry: string) {
 	}
 }
 
-export async function cli_sqlite_runtime(
-	command: CliCommand,
-	cwd: string,
-	signal: AbortSignal,
-) {
-	const entry = command.resolved_path;
-	const extension = guarded_sqlite_extension(entry);
-	if (extension) {
-		// The official npm entry is already resolved to Node by cli_command.
-		if (command.args.find((arg) => !arg.startsWith("-")) === entry) {
-			return { runtime: command.executable, extension };
-		}
-		if (!(await has_node_shebang(entry))) return undefined;
-		const runtime = await executable("node", cwd, command.env, signal);
-		if (runtime) return { runtime, extension };
+/** A pinned program for the file at `real`, found as `found`. */
+async function pin(
+	found: string,
+	real: string,
+	args: readonly string[] = [],
+	also: readonly string[] = [],
+): Promise<PinnedProgram> {
+	const files: FileIdentity[] = [];
+	for (const path of [real, ...also]) {
+		const identity = await stat(path, { bigint: true });
+		files.push({ path, dev: identity.dev, ino: identity.ino });
 	}
-	if (basename(entry) === "codegraph" && basename(dirname(entry)) === "bin") {
-		const bundle = dirname(dirname(entry));
-		const dist = join(bundle, "lib", "dist");
-		return {
-			runtime: join(bundle, "node"),
-			extension: join(dist, "db", "codegraph-fts-scorer.so"),
-		};
+	return { executable: real, argv0: found, args, files };
+}
+
+/** The runtime and guarded SQLite extension of `cli`, if it has them. */
+export async function cli_sqlite_runtime(
+	cli: PinnedCli,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+): Promise<{ runtime: PinnedProgram; extension: string } | undefined> {
+	const entry = cli.resolved_path;
+	const extension = guarded_sqlite_extension(entry);
+	try {
+		if (extension) {
+			// The official npm entry is already resolved to Node by resolve_cli.
+			if (cli.args.find((arg) => !arg.startsWith("-")) === entry) {
+				return {
+					runtime: await pin(cli.argv0, cli.executable),
+					extension,
+				};
+			}
+			if (!(await has_node_shebang(entry))) return undefined;
+			const node = await locate("node", cwd, env, signal);
+			if (node) return { runtime: await pin(node.found, node.real), extension };
+		}
+		if (basename(entry) === "codegraph" && basename(dirname(entry)) === "bin") {
+			const bundle = dirname(dirname(entry));
+			const node = join(bundle, "node");
+			return {
+				runtime: await pin(node, await realpath(node)),
+				extension: join(bundle, "lib", "dist", "db", "codegraph-fts-scorer.so"),
+			};
+		}
+	} catch {
+		signal.throwIfAborted();
+		// No runtime to pin: the probe uses its fallback.
 	}
 	return undefined;
 }
 
-async function mise_codegraph(
+function failure_text(error: unknown) {
+	if (error instanceof Error && "stderr" in error) {
+		const stderr = String(error.stderr).trim();
+		if (stderr) return stderr;
+	}
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** The real file `mise which name` selects in `cwd`; never mise itself. */
+async function mise_which(
+	mise: string,
+	name: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+) {
+	const refuse = (why: string) =>
+		new Error(
+			`CodeGraph could not find the ${name} that mise runs in ${cwd}: ${why}`,
+		);
+	let found: string;
+	try {
+		const { stdout } = await exec_file(mise, ["which", name], {
+			cwd,
+			env,
+			signal,
+			timeout: MISE_TIMEOUT_MS,
+		});
+		found = stdout.trimEnd();
+	} catch (error) {
+		signal.throwIfAborted();
+		throw refuse(`\`mise which ${name}\` failed: ${failure_text(error)}`);
+	}
+	if (!isAbsolute(found)) throw refuse(`mise answered "${found}".`);
+	const real = await realpath(found);
+	if (real === mise || !(await stat(real)).isFile())
+		throw refuse(`mise answered ${found}, which is not a program.`);
+	await access(real, constants.X_OK);
+	return { found, real };
+}
+
+/** `mise env --json` in `cwd` applied to `env`. */
+async function mise_env(
 	mise: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
 ) {
+	let stdout: string;
 	try {
-		const { stdout } = await exec_file(mise, ["which", "codegraph"], {
+		({ stdout } = await exec_file(mise, ["env", "--json"], {
 			cwd,
 			env,
 			signal,
-			timeout: 2000,
-		});
-		const path = stdout.trimEnd();
-		if (!isAbsolute(path)) return undefined;
-		const entry = await realpath(path);
-		if (entry === mise || !(await stat(entry)).isFile()) return undefined;
-		await access(entry, constants.X_OK);
-		const activation = await exec_file(mise, ["env", "--json"], {
-			cwd,
-			env,
-			signal,
-			timeout: 2000,
-		});
-		const settings: unknown = JSON.parse(activation.stdout);
-		if (!settings || typeof settings !== "object" || Array.isArray(settings))
-			return undefined;
-		const activated = { ...env };
-		for (const [key, value] of Object.entries(settings)) {
-			if (typeof value === "string") activated[key] = value;
-			else if (value === null) delete activated[key];
-			else return undefined;
-		}
-		return { entry, env: { ...activated, NO_COLOR: "1" } };
-	} catch {
+			timeout: MISE_TIMEOUT_MS,
+		}));
+	} catch (error) {
 		signal.throwIfAborted();
-		// A missing mise tool still reports the shim's own failure when run.
+		throw new Error(
+			`CodeGraph could not read mise's environment for ${cwd}: ${failure_text(error)}`,
+		);
 	}
-	return undefined;
+	const settings: unknown = JSON.parse(stdout);
+	if (!settings || typeof settings !== "object" || Array.isArray(settings))
+		throw new Error(
+			`CodeGraph could not read mise's environment for ${cwd}: it is not a JSON object.`,
+		);
+	const activated = { ...env };
+	for (const [key, value] of Object.entries(settings)) {
+		if (typeof value === "string") activated[key] = value;
+		else if (value === null) delete activated[key];
+		else
+			throw new Error(
+				`CodeGraph could not read mise's environment for ${cwd}: ${key} is not a string.`,
+			);
+	}
+	return activated;
 }
 
-export async function cli_command(
-	args: readonly string[],
+/**
+ * `name` on `env`'s PATH: the entry found and its real file. Through a mise
+ * shim, the tool mise selects. Undefined when PATH has no such program.
+ */
+async function locate(
+	name: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+) {
+	const found = await executable(name, cwd, env, signal);
+	if (!found) return undefined;
+	const real = await realpath(found);
+	return basename(real) === "mise"
+		? mise_which(real, name, cwd, env, signal)
+		: { found, real };
+}
+
+/** `name` on `env`'s PATH as a pinned program, or undefined when PATH has none. */
+export async function locate_tool(
+	name: string,
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal,
+): Promise<PinnedProgram | undefined> {
+	const tool = await locate(name, cwd, env, signal);
+	return tool && pin(tool.found, tool.real);
+}
+
+/**
+ * The CodeGraph CLI on `caller_env`'s PATH, pinned to the files it runs, and
+ * the environment it runs in. Through a mise shim, the CLI is the tool mise
+ * selects and the environment is mise's activation for `cwd`.
+ */
+export async function resolve_cli(
 	cwd: string,
 	caller_env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
-): Promise<CliCommand> {
+): Promise<{ cli?: PinnedCli; env: NodeJS.ProcessEnv }> {
 	// The CLI colours its output when CI or FORCE_COLOR is set; the extension
 	// reads that output (lock refusals) and shows it as text.
-	let env = { ...caller_env, NO_COLOR: "1" };
-	const fallback = {
-		executable: "codegraph",
-		args,
-		env,
-		resolved_path: "codegraph",
-	};
-	if (process.platform === "win32") return fallback;
-	let command = await executable("codegraph", cwd, env, signal);
-	if (!command) return fallback;
-	let entry = await realpath(command);
-	if (basename(entry) === "mise") {
-		const resolved = await mise_codegraph(entry, cwd, env, signal);
-		if (resolved) {
-			command = entry = resolved.entry;
-			env = resolved.env;
-		}
+	let env: NodeJS.ProcessEnv = { ...caller_env, NO_COLOR: "1" };
+	if (process.platform === "win32") {
+		// Windows resolves the command itself.
+		const cli = { executable: "codegraph", argv0: "codegraph", args: [] };
+		return { cli: { ...cli, files: [], resolved_path: "codegraph" }, env };
 	}
-	const on_path = {
-		...fallback,
-		env,
-		executable: command,
-		resolved_path: entry,
-	};
+	const found = await executable("codegraph", cwd, env, signal);
+	if (!found) return { env };
+	let command = { found, real: await realpath(found) };
+	if (basename(command.real) === "mise") {
+		const mise = command.real;
+		command = await mise_which(mise, "codegraph", cwd, env, signal);
+		env = { ...(await mise_env(mise, cwd, env, signal)), NO_COLOR: "1" };
+	}
+	const entry = command.real;
 	if (NPM_SHIM.test(entry)) {
 		// The platform launcher execs its bundled Node. The npm shim would
 		// retain an extra process while spawnSync waits for that launcher.
 		const launcher = await bundled_launcher(entry, cwd, env, signal);
-		const resolved_path = await realpath(launcher);
+		const real = await realpath(launcher);
 		return {
-			executable: launcher,
-			args,
+			cli: { ...(await pin(launcher, real)), resolved_path: real },
 			env,
-			resolved_path,
 		};
 	}
+	const on_path = async () => ({
+		cli: { ...(await pin(command.found, entry)), resolved_path: entry },
+		env,
+	});
 	if (!NPM_ENTRY.test(entry) || !(await has_node_shebang(entry)))
-		return on_path;
-	const node = await executable("node", cwd, env, signal);
-	if (!node) return on_path;
+		return on_path();
+	const node = await locate("node", cwd, env, signal);
+	if (!node) return on_path();
 	// The official npm entry would otherwise fork synchronously to add this flag.
 	// Supplying it directly preserves a single, signalable CLI process.
-	const flags = await node_flags(node, cwd, env, signal);
-	return {
-		executable: node,
-		args: [...flags, entry, ...args],
-		env,
-		resolved_path: entry,
-	};
+	const flags = await node_flags(node.real, cwd, env, signal);
+	const cli = await pin(node.found, node.real, [...flags, entry], [entry]);
+	return { cli: { ...cli, resolved_path: entry }, env };
 }

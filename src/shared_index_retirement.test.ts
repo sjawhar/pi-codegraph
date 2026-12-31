@@ -9,6 +9,7 @@ import {
 	retirement_marker,
 	setup,
 } from "../test/shared_index_fixture";
+import { call_context } from "./call_context";
 import { prepare_index_target } from "./index_target";
 import { run_codegraph } from "./run";
 
@@ -216,11 +217,13 @@ describe.skipIf(process.platform === "win32")("prepare_index_target()", () => {
 		const ws = unlisted_worktree();
 		const root = realpathSync(ws.root);
 		retirement_marker(root);
+		const args = ["query", "symbol"];
+		const context = await call_context(args, ws.root, process.env, ws.signal);
 		const original = process.platform;
 		Object.defineProperty(process, "platform", { value: platform });
 		try {
 			await expect(
-				prepare_index_target(["query", "symbol"], ws.root, ws.signal),
+				prepare_index_target(args, context, ws.signal),
 			).rejects.toThrow(
 				`CodeGraph is not initialized in linked worktree ${root}.`,
 			);

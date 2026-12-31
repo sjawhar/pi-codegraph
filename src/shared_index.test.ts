@@ -3,11 +3,12 @@ import {
 	existsSync,
 	linkSync,
 	mkdirSync,
+	readFileSync,
 	symlinkSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
@@ -21,6 +22,7 @@ import {
 	STOCK_READ_REFUSAL,
 	setup,
 } from "../test/shared_index_fixture";
+import { call_context } from "./call_context";
 import type { RunCli } from "./run";
 import { run_with_shared_index } from "./shared_index";
 
@@ -193,9 +195,8 @@ describe.skipIf(process.platform === "win32")(
 			]);
 		});
 
-		test("given a cli symlink repointed to a new executable: should reread readiness", async () => {
+		test("given a cli symlink repointed to a new executable: should reread readiness with the new executable", async () => {
 			const ws = setup();
-			vi.stubEnv("FIXTURE_REQUIRE_SHIM", "1");
 			ws.shared("ready", PREVIOUS);
 			await ws.run();
 			const replacement = join(ws.dir, "codegraph-new");
@@ -205,12 +206,14 @@ describe.skipIf(process.platform === "win32")(
 			unlinkSync(ws.cli);
 			symlinkSync(replacement, ws.cli);
 			await ws.run();
-			expect(ws.calls().map(([action]) => action)).toEqual([
-				"status",
-				"query",
-				"status",
-				"query",
-			]);
+			const runs = readFileSync(join(ws.dir, "calls.jsonl"), "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => (JSON.parse(line) as string[]).slice(0, 2))
+				.map(([program, action]) => `${basename(program ?? "")} ${action}`);
+			expect(runs.join(", ")).toBe(
+				"codegraph-fork status, codegraph-fork query, codegraph-new status, codegraph-new query",
+			);
 		});
 
 		test.each([
@@ -302,13 +305,10 @@ describe.skipIf(process.platform === "win32")(
 					temp_file_path: "",
 				};
 			});
-			const result = await run_with_shared_index(
-				run,
-				["query", "symbol", "--path", ws.root],
-				ws.root,
-				join(ws.store, "shared.json"),
-				controller.signal,
-			);
+			const args = ["query", "symbol", "--path", ws.root];
+			const { signal } = controller;
+			const context = await call_context(args, ws.root, process.env, signal);
+			const result = await run_with_shared_index(run, args, context, signal);
 			expect(result.exit_code).toBe(-1);
 			expect(result.stdout_head).toMatch(/cancelled/i);
 			expect(run.mock.calls.map(([args]) => args[0])).toEqual(actions);

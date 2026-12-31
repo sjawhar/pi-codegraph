@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
+import { statSync } from "node:fs";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import { type CliCommand, cli_sqlite_runtime } from "./cli_command";
+import type { CallContext } from "./call_context";
+import { context_changed } from "./call_identity";
 import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 
 const SCHEMA_SELECT =
@@ -35,21 +36,26 @@ process.stdout.write(JSON.stringify(selected ?? null));
 export async function probe_schema(
 	directories: readonly string[],
 	database_name: string,
-	cwd: string,
+	context: CallContext,
 	signal: AbortSignal,
-	command: CliCommand,
 ): Promise<string | null | undefined> {
 	signal.throwIfAborted();
 	if (directories.length === 0) return null;
+	const { sqlite } = context;
+	const changed = context_changed(context, "the schema probe", sqlite?.runtime);
+	if (changed) throw new Error(changed);
 	if (process.platform !== "linux")
 		return (
 			(await probe_schema_in_thread(directories, database_name, signal)) ?? null
 		);
 	try {
-		const sqlite = await cli_sqlite_runtime(command, cwd, signal);
-		if (!sqlite || !(await stat(sqlite.extension)).isFile()) return undefined;
+		if (
+			!sqlite ||
+			!statSync(sqlite.extension, { throwIfNoEntry: false })?.isFile()
+		)
+			return undefined;
 		const { stdout } = await exec_file(
-			sqlite.runtime,
+			sqlite.runtime.executable,
 			[
 				"-e",
 				SCHEMA_PROBE_SCRIPT,
@@ -57,7 +63,7 @@ export async function probe_schema(
 				database_name,
 				...directories,
 			],
-			{ cwd, env: command.env, signal, killSignal: "SIGKILL" },
+			{ cwd: context.cwd, env: context.env, signal, killSignal: "SIGKILL" },
 		);
 		const selected: unknown = JSON.parse(stdout);
 		return selected === null
@@ -71,17 +77,22 @@ export async function probe_schema(
 }
 
 export async function cli_status_directory(
-	command: CliCommand,
+	context: CallContext,
 	root: string,
-	cwd: string,
-	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
+	directory_name?: string,
 ) {
+	const { cli } = context;
+	if (!cli) return undefined;
+	const env =
+		directory_name === undefined
+			? context.env
+			: { ...context.env, CODEGRAPH_DIR: directory_name };
 	try {
 		const { stdout } = await exec_file(
-			command.executable,
-			[...command.args, "status", root, "--json"],
-			{ cwd, env, signal, killSignal: "SIGKILL" },
+			cli.executable,
+			[...cli.args, "status", root, "--json"],
+			{ cwd: context.cwd, env, signal, killSignal: "SIGKILL" },
 		);
 		const status = JSON.parse(stdout);
 		return status?.initialized === true && typeof status.indexPath === "string"

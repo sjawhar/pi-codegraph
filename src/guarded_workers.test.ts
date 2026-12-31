@@ -27,6 +27,7 @@ import {
 	run_overlay_fixture,
 } from "../test/retirement_overlay_fixture";
 import { setup } from "../test/shared_index_fixture";
+import { call_context } from "./call_context";
 import { prepare_index_target } from "./index_target";
 import { WAL_FLOOR_BYTES, WAL_FLUSH_SCRIPT } from "./wal_flush";
 
@@ -89,7 +90,9 @@ function fixture(worker: Worker, guarded = true, checkout?: string, cli = "") {
 	const abort = new AbortController();
 	const start = async (prelude = ""): Promise<unknown> => {
 		if (worker === "probe") {
-			return (await prepare_index_target(["unlock", nested], dir, abort.signal))
+			const args = ["unlock", nested];
+			const context = await call_context(args, dir, process.env, abort.signal);
+			return (await prepare_index_target(args, context, abort.signal))
 				.directory;
 		}
 		const extension = join(

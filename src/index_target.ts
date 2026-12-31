@@ -19,7 +19,7 @@ import {
 	relative,
 	resolve,
 } from "node:path";
-import { type CliCommand, cli_command } from "./cli_command";
+import type { CallContext } from "./call_context";
 import {
 	retained_by_retirement,
 	retirement_pending,
@@ -119,8 +119,12 @@ async function linked_root(start: string, signal: AbortSignal) {
 	return undefined;
 }
 
-async function default_directory(root: string) {
-	const configured = process.env.CODEGRAPH_DIR?.trim();
+/** The data directory CodeGraph uses in `root` under the call's environment. */
+export async function default_directory(
+	root: string,
+	context: Pick<CallContext, "codegraph_dir" | "env">,
+) {
+	const configured = context.codegraph_dir?.trim();
 	if (configured) {
 		// CodeGraph accepts one directory segment, including on Windows.
 		return configured === "." ||
@@ -131,7 +135,7 @@ async function default_directory(root: string) {
 			: configured;
 	}
 	if (
-		(process.env.WSL_DISTRO_NAME ||
+		(context.env.WSL_DISTRO_NAME ||
 			release().toLowerCase().includes("microsoft")) &&
 		/^\/mnt\/[a-z](?:\/|$)/i.test(root)
 	) {
@@ -157,6 +161,7 @@ async function directory_entries(directory: string) {
 
 export async function checkout_overlay_directory(
 	physical_start: string,
+	context: CallContext,
 	signal: AbortSignal,
 	options: { verify_local?: boolean } = {},
 ): Promise<string | undefined> {
@@ -168,7 +173,7 @@ export async function checkout_overlay_directory(
 			break;
 		}
 	}
-	const directory = join(root, await default_directory(root));
+	const directory = join(root, await default_directory(root, context));
 	const files = await directory_entries(directory);
 	signal.throwIfAborted();
 	if (!files.some((file) => OVERLAY_DATABASE.test(file))) return;
@@ -185,29 +190,25 @@ export async function checkout_overlay_directory(
 /** True when `directory` holds a database with CodeGraph's schema, or one it cannot read. */
 export async function index_initialized(
 	directory: string,
-	cwd: string,
+	context: CallContext,
 	signal: AbortSignal,
-	command?: CliCommand,
 ) {
 	if (!(await optional_stat(join(directory, INDEX_DATABASE), true))?.isFile())
 		return false;
-	const cli = command ?? (await cli_command([], cwd, process.env, signal));
 	const selected = await probe_schema(
 		[directory],
 		INDEX_DATABASE,
-		cwd,
+		context,
 		signal,
-		cli,
 	);
 	if (selected !== undefined) return selected !== null;
 	return (
 		directory ===
 		(await cli_status_directory(
-			cli,
+			context,
 			dirname(directory),
-			cwd,
-			{ ...cli.env, CODEGRAPH_DIR: basename(directory) },
 			signal,
+			basename(directory),
 		))
 	);
 }
@@ -320,28 +321,31 @@ export function index_request(args: readonly string[], cwd: string) {
 
 export async function prepare_index_target(
 	args: readonly string[],
-	cwd: string,
+	context: CallContext,
 	signal: AbortSignal,
 	checkout_root?: string,
-	command?: CliCommand,
 ): Promise<IndexTarget> {
-	const request = index_request(args, cwd);
+	const request = index_request(args, context.cwd);
 	if (!request) return { args };
 	const action = args[0];
 	const { explicit, positional, path_slot } = request;
 	const start = checkout_root ?? request.root;
-	const physical_start = await realpath(start).catch(() => start);
+	// A shared call's checkout as the call read it; a changed one is refused
+	// before each spawn.
+	const physical_start =
+		checkout_root !== undefined && context.checkout?.root === checkout_root
+			? context.checkout.physical
+			: await realpath(start).catch(() => start);
 	const worktree = await linked_root(physical_start, signal);
 	if (checkout_root) {
-		const directory = join(
-			physical_start,
-			await default_directory(physical_start),
-		);
+		const directory =
+			context.index_directory?.path ??
+			join(physical_start, await default_directory(physical_start, context));
 		if (worktree) {
 			await assert_local_data(directory, signal);
 			if (worktree !== physical_start) {
 				await assert_local_data(
-					join(worktree, await default_directory(worktree)),
+					join(worktree, await default_directory(worktree, context)),
 					signal,
 				);
 			}
@@ -352,10 +356,13 @@ export async function prepare_index_target(
 		else local.push("--path", start);
 		return { args: local, directory };
 	}
-	if (action === "unlock" && process.env.CODEGRAPH_SHARED_CONFIG) {
-		const directory = await checkout_overlay_directory(physical_start, signal, {
-			verify_local: true,
-		});
+	if (action === "unlock" && context.shared_config) {
+		const directory = await checkout_overlay_directory(
+			physical_start,
+			context,
+			signal,
+			{ verify_local: true },
+		);
 		if (directory) return { args, directory };
 	}
 	if (worktree) {
@@ -370,7 +377,7 @@ export async function prepare_index_target(
 			signal.throwIfAborted();
 			if (root === worktree && (await holds_index(reserved, signal)))
 				candidates.push(reserved);
-			const configured = await default_directory(root);
+			const configured = await default_directory(root, context);
 			for (const name of configured === DEFAULT_DIR
 				? [configured]
 				: [configured, DEFAULT_DIR]) {
@@ -382,26 +389,22 @@ export async function prepare_index_target(
 		}
 		let selected: string | null | undefined = candidates[0];
 		if (candidates.length > 1) {
-			const cli = command ?? (await cli_command([], cwd, process.env, signal));
 			selected = await probe_schema(
 				candidates,
 				INDEX_DATABASE,
-				cwd,
+				context,
 				signal,
-				cli,
 			);
 			if (selected === undefined) {
 				for (const directory of candidates) {
-					const env = { ...cli.env, CODEGRAPH_DIR: basename(directory) };
 					if (
 						(await retirement_pending(directory)) ||
 						directory ===
 							(await cli_status_directory(
-								cli,
+								context,
 								dirname(directory),
-								cwd,
-								env,
 								signal,
+								basename(directory),
 							))
 					) {
 						selected = directory;
@@ -448,7 +451,7 @@ export async function prepare_index_target(
 			args: local,
 			directory,
 			alias,
-			env: { ...(command?.env ?? process.env), CODEGRAPH_DIR: name },
+			env: { ...context.env, CODEGRAPH_DIR: name },
 		};
 	}
 	// init and an explicitly targeted index rebuild do not use the CLI's ancestor fallback.
@@ -457,7 +460,7 @@ export async function prepare_index_target(
 	const directories: string[] = [];
 	for (const root of ancestors(start)) {
 		signal.throwIfAborted();
-		const directory = join(root, await default_directory(root));
+		const directory = join(root, await default_directory(root, context));
 		if (exact) return { args, directory };
 		if (await retirement_pending(directory)) {
 			directories.push(directory);
@@ -468,16 +471,14 @@ export async function prepare_index_target(
 	}
 	if (directories.length < 2 && action !== "unlock")
 		return { args, directory: directories[0] };
-	const cli = command ?? (await cli_command([], cwd, process.env, signal));
 	const guarded = await probe_schema(
 		directories,
 		INDEX_DATABASE,
-		cwd,
+		context,
 		signal,
-		cli,
 	);
 	if (guarded !== undefined) return { args, directory: guarded ?? undefined };
-	const selected = await cli_status_directory(cli, start, cwd, cli.env, signal);
+	const selected = await cli_status_directory(context, start, signal);
 	for (const directory of directories) {
 		if (directory === selected || (await retirement_pending(directory)))
 			return { args, directory };

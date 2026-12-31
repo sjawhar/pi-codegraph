@@ -41,7 +41,6 @@ const CLI = `
 const fs = require('node:fs');
 const path = require('node:path');
 const [action, ...args] = process.argv.slice(2);
-if (process.env.FIXTURE_REQUIRE_SHIM && path.basename(process.argv[1]) !== 'codegraph') process.exit(47);
 const positional = ['status', 'init', 'index', 'sync', 'unlock'].includes(action);
 const flag = args.indexOf('--path');
 const requested = path.resolve((positional && !args[0]?.startsWith('-') ? args[0] : flag < 0 ? undefined : args[flag+1]) ?? '.');

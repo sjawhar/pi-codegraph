@@ -1,13 +1,9 @@
-import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
-import { dirname, isAbsolute, resolve } from "node:path";
-import { promisify } from "node:util";
-import { cli_command } from "./cli_command";
+import { resolve } from "node:path";
+import type { CallContext } from "./call_context";
 import { checkout_overlay_directory, index_request } from "./index_target";
 import { strip_ansi } from "./output";
 import type { RunCli, RunnerResult } from "./run";
 
-const exec_file = promisify(execFile);
 const STATUS_TTL_MS = 60_000;
 const GENERATION = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const PREPARE_STATES = [
@@ -147,43 +143,35 @@ function guidance(state: Refusal, withdrawn = false): RunnerResult {
 	);
 }
 
+/**
+ * Runs a shared call: readiness, then prepare and init when the checkout
+ * needs a base, then the action. Every step runs on `context`'s checkout,
+ * CLI and environment. Stock calls keep their original arguments; only the
+ * shared probe and shared commands use the checkout root.
+ */
 export async function run_with_shared_index(
 	run: RunCli,
 	args: readonly string[],
-	cwd: string,
-	config: string,
+	context: CallContext,
 	signal?: AbortSignal,
 ): Promise<RunnerResult> {
+	const { cwd, store } = context;
 	const request = index_request(args, cwd);
-	if (!request) return run(args, cwd, signal);
-	let root = request.root;
+	if (!request || !context.checkout || store === undefined)
+		return run(args, cwd, signal);
+	const { root, physical: physical_root } = context.checkout;
+	const prepare = ["prepare", "--checkout", root, "--store", store];
 	const action = args[0] ?? "";
 	try {
-		if (!request.explicit) {
-			// Stock calls keep their original arguments. Only the shared probe
-			// and shared commands need the current Git checkout rather than cwd.
-			try {
-				const { stdout } = await exec_file(
-					"git",
-					["rev-parse", "--show-toplevel"],
-					{ cwd, signal, timeout: 1000 },
-				);
-				const checkout = stdout.trimEnd();
-				if (isAbsolute(checkout)) root = checkout;
-			} catch {
-				signal?.throwIfAborted();
-			}
-		}
-		const physical_root = await realpath(root).catch(() => root);
 		const probe_signal = signal ?? new AbortController().signal;
-		const command = await cli_command([], cwd, process.env, probe_signal);
+		// Readiness stays cached per resolved CLI, not per PATH entry.
 		const key = JSON.stringify([
-			command.resolved_path,
-			command.executable,
-			config,
-			command.env.CODEGRAPH_DIR,
+			context.cli?.resolved_path,
+			context.cli?.executable,
+			context.shared_config,
+			context.codegraph_dir,
 		]);
-		const exact = { command, checkout_root: root };
+		const exact = { checkout_root: root };
 
 		async function probe(
 			allow_stock_fallback: boolean,
@@ -207,7 +195,11 @@ export async function run_with_shared_index(
 				if (
 					allow_stock_fallback &&
 					!signal?.aborted &&
-					!(await checkout_overlay_directory(physical_root, probe_signal))
+					!(await checkout_overlay_directory(
+						physical_root,
+						context,
+						probe_signal,
+					))
 				) {
 					// The CLI still checks the source list before a write.
 					return { mode: "stock" };
@@ -245,7 +237,7 @@ export async function run_with_shared_index(
 		): Promise<RunnerResult> {
 			if ("exit_code" in status) return status;
 			if (status.mode !== "shared") {
-				const result = await run(args, cwd, signal, { command });
+				const result = await run(args, cwd, signal);
 				const refusal = refusal_in(result);
 				if (!refusal) return result;
 				const refreshed = await recheck();
@@ -258,18 +250,7 @@ export async function run_with_shared_index(
 			const needs_base = PREPARE_STATES.includes(status.state);
 			if (needs_base) {
 				readiness.delete(physical_root);
-				const prepared = await run(
-					[
-						"prepare",
-						"--checkout",
-						root,
-						"--store",
-						dirname(resolve(cwd, config)),
-					],
-					cwd,
-					signal,
-					{ prepare: true },
-				);
+				const prepared = await run(prepare, cwd, signal, { prepare: true });
 				if (prepared.exit_code === 3)
 					return guidance("base-missing", status.state === "base-withdrawn");
 				if (prepared.exit_code === 4) return guidance("disk-low");

@@ -5,6 +5,7 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	symlinkSync,
@@ -149,11 +150,11 @@ describe.skipIf(process.platform !== "linux")(
 			}
 		}, 45_000);
 
-		test("given a CLI found missing after the gate let the call in: should refuse and leave the lock free", async () => {
+		test("given a CLI that cannot be found: should refuse before the gate opens the lock", async () => {
 			const dir = fake_cli("");
 			const [a] = checkouts(dir, "a");
 			// codegraph on PATH resolves to the npm shim, with no package.json and
-			// no bundle beside it, so finding the CLI fails after the gate.
+			// no bundle beside it.
 			const shim = join(
 				dir,
 				"node_modules",
@@ -167,9 +168,45 @@ describe.skipIf(process.platform !== "linux")(
 			symlinkSync(shim, join(dir, "codegraph"));
 			const result = await run_codegraph(["init", a as string], a);
 			expect(result.exit_code).toBe(-1);
-			expect(result.stdout_head).not.toMatch(/build lock/);
-			expect(existsSync(BUILD_GATE.lock_path)).toBe(true);
-			expect(lock_free()).toBe(true);
+			expect(result.stdout_head).toMatch(/npm platform bundle is missing/);
+			expect(existsSync(BUILD_GATE.lock_path)).toBe(false);
+		}, 60_000);
+
+		// Mutation: skip the executable's identity check before the spawn; the
+		// replacement then runs under the lock.
+		test("given a CLI replaced after the gate let the call in: should refuse and leave the lock free", async () => {
+			const dir = fake_cli(INIT_CLI);
+			const [a] = checkouts(dir, "a");
+			const cli = join(dir, "codegraph");
+			const ran = join(dir, "replacement-ran");
+			writeFileSync(
+				`${cli}.next`,
+				`#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(ran)}, '');`,
+				{ mode: 0o700 },
+			);
+			// The gate's flock(1) replaces the CLI's file, then takes the lock.
+			const real = on_path("flock");
+			writeFileSync(
+				join(dir, "flock"),
+				`#!/bin/sh\nmv -f '${cli}.next' '${cli}' 2>/dev/null\nexec '${real}' "$@"\n`,
+				{ mode: 0o700 },
+			);
+			const result = await run_codegraph(["init", a as string], a);
+			expect({
+				exit: result.exit_code,
+				refused: result.stdout_head.includes(
+					`${realpathSync(cli)} is no longer the executable this call began with`,
+				),
+				ran: existsSync(ran),
+				lock_opened: existsSync(BUILD_GATE.lock_path),
+				lock_free: lock_free(),
+			}).toEqual({
+				exit: -1,
+				refused: true,
+				ran: false,
+				lock_opened: true,
+				lock_free: true,
+			});
 		}, 60_000);
 
 		test("given a cancel while flock(1) waits: should answer only once flock(1) has exited", async () => {

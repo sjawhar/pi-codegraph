@@ -12,6 +12,7 @@
 
 import { spawn } from "node:child_process";
 import {
+	appendFile,
 	mkdir,
 	readdir,
 	readFile,
@@ -271,7 +272,10 @@ export const find_flush_target = async (
  * Starts the flush of each database in `target`, detached and at idle IO
  * priority, so it outlives the tool call and the session that made it.
  */
-export const start_wal_flush = async (target: FlushTarget): Promise<void> => {
+export const start_wal_flush = async (
+	target: FlushTarget,
+	env: Readonly<NodeJS.ProcessEnv>,
+): Promise<void> => {
 	const log = wal_flush_log_path();
 	try {
 		await mkdir(dirname(log), { recursive: true });
@@ -297,10 +301,33 @@ export const start_wal_flush = async (target: FlushTarget): Promise<void> => {
 				String(HOLD_WAIT_MS),
 				target.extension ?? "",
 			],
-			{ detached: true, stdio: "ignore" },
+			{ detached: true, env: { ...env }, stdio: "ignore" },
 		);
 		// No ionice on this machine: the log stays until the next write closes it.
 		child.on("error", () => {});
 		child.unref();
+	}
+};
+
+/** Records, for each database in `target`, that its flush did not start and why. */
+export const skip_wal_flush = async (
+	target: FlushTarget,
+	why: string,
+): Promise<void> => {
+	const log = wal_flush_log_path();
+	const at = new Date().toISOString();
+	try {
+		await mkdir(dirname(log), { recursive: true });
+		await appendFile(
+			log,
+			target.databases
+				.map(
+					(db) =>
+						`${JSON.stringify({ at, db: db.path, flush: "skipped", why })}\n`,
+				)
+				.join(""),
+		);
+	} catch {
+		// The skip goes unrecorded, as a flush whose log cannot be written does.
 	}
 };

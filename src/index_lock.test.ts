@@ -23,6 +23,7 @@ import {
 	guarded_extension,
 	install_test_cli,
 } from "../test/guarded_cli_fixture";
+import { call_context } from "./call_context";
 import { prepare_index_target } from "./index_target";
 import { WAL_FLUSH_SCRIPT } from "./wal_flush";
 
@@ -333,14 +334,12 @@ describe.skipIf(process.platform !== "linux")("prepare_index_target()", () => {
 			db.close();
 		}
 		if (symlink) symlinkSync(physical_db, inner_db);
-		const select = async () =>
-			(
-				await prepare_index_target(
-					["unlock", nested],
-					dir,
-					new AbortController().signal,
-				)
-			).directory;
+		const select = async () => {
+			const args = ["unlock", nested];
+			const signal = new AbortController().signal;
+			const context = await call_context(args, dir, process.env, signal);
+			return (await prepare_index_target(args, context, signal)).directory;
+		};
 		return { dir, inner_index, outer_index, inner_db, physical_db, select };
 	};
 
