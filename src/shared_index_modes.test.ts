@@ -144,17 +144,20 @@ describe.skipIf(process.platform === "win32")(
 			).toEqual(actions);
 		});
 
-		test("given a stock refusal naming a shared state and a recheck that still reports stock: should return the CLI result after one recheck", async () => {
+		// CodeGraph's status reports a source list without bucket provenance as
+		// unlisted while its commands refuse with base-missing.
+		test("given a stock refusal naming a shared state and a recheck that still reports stock: should give the refusal's guidance after one recheck", async () => {
 			const ws = setup();
 			ws.set_state({
 				mode: "shared",
 				state: "base-missing",
 				probeStatus: { initialized: true },
 			});
-			expect(await ws.run()).toMatchObject({
-				exit: 1,
-				text: expect.stringContaining("base-missing: overlay unavailable"),
-			});
+			const result = await ws.run();
+			expect([result.exit, result.text.startsWith("base-missing:")]).toEqual([
+				0,
+				true,
+			]);
 			expect(ws.calls().map(([action]) => action)).toEqual([
 				"status",
 				"query",

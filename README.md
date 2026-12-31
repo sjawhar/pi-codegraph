@@ -75,7 +75,7 @@ codegraph init
 > [!NOTE]
 > In per-checkout mode, `codegraph init` builds the initial index. Use `codegraph status` to check it, `codegraph sync` after edits, and `codegraph index` for a full rebuild.
 
-If your environment supplies a compatible CodeGraph CLI, `codegraph-bases`, and `CODEGRAPH_SHARED_CONFIG`, give `project_path` the checkout root. For a repository in the shared list, the tool prepares a base and builds the checkout's overlay when needed. The overlay stores differences from the base. The tool replaces an unavailable base when it can. If it returns `base-missing`, `disk-low`, or `base-withdrawn`, follow the guidance in the result.
+If your environment supplies a compatible CodeGraph CLI, `codegraph-bases`, and `CODEGRAPH_SHARED_CONFIG`, give `project_path` the checkout root. For a repository in the shared list, the tool prepares a base and builds the checkout's overlay when needed. The overlay stores differences from the base. The tool replaces an unavailable base when it can. If it returns `base-missing`, `disk-low`, or `base-withdrawn`, follow the guidance in the result. If CodeGraph cannot read the shared index or the shared list, the tool returns CodeGraph's error and prepares no base.
 
 ### Verify the setup
 

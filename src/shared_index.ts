@@ -54,12 +54,30 @@ function invalid_status(result: RunnerResult): RunnerResult {
 	);
 }
 
+// A shared read that failed: status --json prints one JSON object with the
+// fault's state label, or "unknown", and exits nonzero. It is an error whatever
+// state it names. A failure without that object says nothing about the mode.
+function shared_fault(
+	result: RunnerResult,
+	root: string,
+): RunnerResult | undefined {
+	const data = read_json(result.stdout_head);
+	if (!data || !("mode" in data) || data.mode !== "shared") return undefined;
+	const state =
+		"state" in data && typeof data.state === "string" ? data.state : "unknown";
+	return response(
+		`CodeGraph could not read the shared index for ${root} (status state ${state}).`,
+		result.exit_code,
+		result.stderr,
+	);
+}
+
 function read_status(
 	result: RunnerResult,
 	root: string,
 	physical_root: string,
 ): Status | RunnerResult | undefined {
-	if (result.exit_code !== 0) return undefined;
+	if (result.exit_code !== 0) return shared_fault(result, root);
 	const data = read_json(result.stdout_head);
 	if (!data) return undefined;
 	const initialized =
@@ -228,8 +246,13 @@ export async function run_with_shared_index(
 			if ("exit_code" in status) return status;
 			if (status.mode !== "shared") {
 				const result = await run(args, cwd, signal, { command });
-				const refreshed = refusal_in(result) ? await recheck() : undefined;
-				return refreshed ? execute(refreshed, true) : result;
+				const refusal = refusal_in(result);
+				if (!refusal) return result;
+				const refreshed = await recheck();
+				if (refreshed) return execute(refreshed, true);
+				// The CLI refused a checkout that status still reports unlisted, as
+				// it does for a source list without bucket provenance.
+				return refusal.state ? guidance(refusal.state) : result;
 			}
 			const write_action = WRITE_ACTIONS.includes(action);
 			const needs_base = PREPARE_STATES.includes(status.state);
