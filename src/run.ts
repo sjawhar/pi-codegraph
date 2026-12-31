@@ -41,6 +41,7 @@ import {
 	reader_progress,
 	signal_descendants,
 } from "./process_tree";
+import { project_dir, project_dir_changed } from "./project_dir";
 import {
 	type FlushTarget,
 	find_flush_target,
@@ -113,6 +114,7 @@ export const run_codegraph = (
 		let flush_target: FlushTarget | undefined;
 		let known_children: ProcessIdentity[] = [];
 		let settled = false;
+		let run_done: Promise<void> | undefined;
 
 		const finish = (result: RunnerResult): void => {
 			if (settled) return;
@@ -177,7 +179,15 @@ export const run_codegraph = (
 			stop_message = message;
 			background.abort();
 			if (!child) {
-				finish(failed(message));
+				if (!run_done) {
+					finish(failed(message));
+					return;
+				}
+				// Before the CLI starts, the build gate may hold the lock: once
+				// cancelled, it kills and reaps its flock(1) and closes its
+				// descriptor. The answer waits for that, up to STOP_GRACE_MS.
+				force_stop = setTimeout(() => finish(failed(message)), STOP_GRACE_MS);
+				void run_done.then(() => finish(failed(message)));
 				return;
 			}
 			force_stop = setTimeout(() => {
@@ -219,6 +229,11 @@ export const run_codegraph = (
 		}
 
 		const run = async () => {
+			const project = project_dir(args, working_dir);
+			if (project && "refused" in project) {
+				finish(failed(project.refused));
+				return;
+			}
 			const target = await prepare_index_target(
 				args,
 				working_dir,
@@ -312,6 +327,11 @@ export const run_codegraph = (
 					background.signal,
 				);
 			if (background.signal.aborted) return;
+			const changed = project_dir_changed(action, project);
+			if (changed) {
+				finish(failed(changed));
+				return;
+			}
 			const temp_file_path = join(
 				tmpdir(),
 				`codegraph-${action}-${Date.now()}-${randomBytes(RANDOM_BYTES_LENGTH).toString("hex")}.txt`,
@@ -440,9 +460,12 @@ export const run_codegraph = (
 				await wait(POLL_MS, undefined, { signal: background.signal });
 			}
 		};
-		void run().catch((error: unknown) => {
-			if (!background.signal.aborted) finish(failed(String(error)));
-		});
+		run_done = run().then(
+			() => undefined,
+			(error: unknown) => {
+				if (!background.signal.aborted) finish(failed(String(error)));
+			},
+		);
 	});
 
 // Keep just the suffix that could begin an alias split across two stream chunks.

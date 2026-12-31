@@ -217,3 +217,19 @@ export async function memory_headroom(): Promise<Headroom | Unmeasured> {
 	if (best && ceiling) return { ...best, ceiling };
 	return machine_headroom();
 }
+
+/**
+ * What this process itself holds that the kernel cannot reclaim while it
+ * runs: its anonymous and shared-memory pages, as a pod has no swap. A build
+ * waits in this process, so this much of each limit on its path stays in use
+ * for the whole wait. Node's resident size, which also counts file pages, when
+ * /proc/self/status cannot be read.
+ */
+export async function own_use() {
+	const source = join(MEMORY_SOURCES.proc_root, "self", "status");
+	const status = await readFile(source, "utf8").catch(() => "");
+	const kib = (key: string) =>
+		Number(new RegExp(`^${key}:\\s+(\\d+) kB$`, "m").exec(status)?.[1]) * 1024;
+	const held = kib("RssAnon") + kib("RssShmem");
+	return Number.isFinite(held) ? held : process.memoryUsage().rss;
+}

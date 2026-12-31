@@ -152,7 +152,7 @@ describe.skipIf(process.platform !== "linux")("the gate's memory wait", () => {
 		const result = await run_codegraph(["init", a as string], a);
 		expect(result.exit_code).toBe(0);
 		expect(result.stdout_head).toContain(
-			`The memory limit under ${root} is 8.0 GiB, less than the 9.0 GiB one full build of a large repository can need, so CodeGraph started this build once 75% of that limit (6.0 GiB) was free`,
+			`The 8.0 GiB memory limit at ${root} leaves 8.0 GiB beside the 0.0 GiB this process holds, less than one full build's 9.0 GiB, so CodeGraph started this build once 75% of that (6.0 GiB) was free`,
 		);
 		expect(intervals(dir, [a as string])).toHaveLength(1);
 	}, 30_000);
@@ -179,7 +179,7 @@ describe.skipIf(process.platform !== "linux")("the gate's memory wait", () => {
 			undefined,
 			(text) => reports.push(text),
 		);
-		const figures = `0.1 GiB of memory is free under ${root} (limit 8.0 GiB, 7.9 GiB in use apart from page cache), and under the 8.0 GiB limit at ${root}, less than one full build's 9.0 GiB, a build starts once 75% of that limit (6.0 GiB) is free`;
+		const figures = `0.1 GiB of memory is free under ${root} (limit 8.0 GiB, 7.9 GiB in use apart from page cache), and the 8.0 GiB memory limit at ${root} leaves 8.0 GiB beside the 0.0 GiB this process holds, less than one full build's 9.0 GiB, so a build starts once 75% of that (6.0 GiB) is free`;
 		expect(reports).toContain(
 			`CodeGraph holds the pod's build lock and waits for memory: ${figures}.`,
 		);
@@ -189,6 +189,42 @@ describe.skipIf(process.platform !== "linux")("the gate's memory wait", () => {
 		);
 		expect(existsSync(join(dir, "builds.jsonl"))).toBe(false);
 	}, 30_000);
+
+	// At exactly one build's need, a rule that asks for the whole limit free
+	// never starts a build: this process's own memory never leaves it free.
+	for (const [limit, note] of [
+		[8, "leaves 7.9 GiB beside the 0.1 GiB this process holds"],
+		[9, "leaves 8.9 GiB beside the 0.1 GiB this process holds"],
+		[10, undefined],
+	] as const)
+		test(`given a limit of ${limit} GiB and 128 MiB that this process holds: should start without waiting${note ? ", under the share rule" : ""}`, async () => {
+			const dir = fake_cli(BUILD_CLI);
+			const [a] = checkouts(dir, "a");
+			BUILD_GATE.headroom_bytes = 9 * GIB;
+			BUILD_GATE.poll_ms = 100;
+			BUILD_GATE.wait_ms = 15_000;
+			const held = 128 * 1024 ** 2;
+			const root = cgroup_fixture(
+				dir,
+				{
+					"": {
+						max: limit * GIB,
+						current: held,
+						stat: `anon ${held}\nfile 0\nactive_file 0\ninactive_file 0\nfile_dirty 0\nfile_writeback 0\n`,
+					},
+				},
+				{ held },
+			);
+			const result = await run_codegraph(["init", a as string], a);
+			expect(result.stdout_head).not.toMatch(/waited \d+ s for memory/);
+			expect(result.exit_code).toBe(0);
+			if (note)
+				expect(result.stdout_head).toContain(
+					`The ${limit}.0 GiB memory limit at ${root} ${note}`,
+				);
+			else expect(result.stdout_head).not.toContain("memory limit at");
+			expect(intervals(dir, [a as string])).toHaveLength(1);
+		}, 30_000);
 
 	test("given a cgroup that cannot be placed: should refuse before it queues, naming what it could not read", async () => {
 		const dir = fake_cli(BUILD_CLI);

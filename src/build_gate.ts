@@ -31,7 +31,7 @@ import {
 	still_at,
 	write_record,
 } from "./build_lock";
-import { memory_headroom, type Unmeasured } from "./memory_headroom";
+import { memory_headroom, own_use, type Unmeasured } from "./memory_headroom";
 
 const GIB = 1024 ** 3;
 
@@ -59,8 +59,9 @@ export const BUILD_GATE = {
 	wait_ms: 15 * 60_000,
 	// The most a full build used in those Jobs, 8.8 GiB, and some room.
 	headroom_bytes: 9 * GIB,
-	// Under a memory limit below headroom_bytes, the share of that limit that
-	// must be free before a build starts.
+	// Under a memory limit that leaves less than headroom_bytes beside what this
+	// process holds, the share of what it leaves that must be free before a
+	// build starts.
 	small_limit_share: 0.75,
 	poll_ms: 5000,
 	// The gate locks and measures only on Linux; tests set another platform.
@@ -102,17 +103,22 @@ export type GateRefusal = { readonly refused: string };
 const gib = (bytes: number) => (bytes / GIB).toFixed(1);
 
 /**
- * One memory sample, raced against the deadline and the caller's signal, so a
- * read that is slow to return neither starts a build after the deadline nor
- * keeps the lock past a cancel. "late" when the deadline comes first.
+ * One memory sample, with what this process itself holds, raced against the
+ * deadline and the caller's signal, so a read that is slow to return neither
+ * starts a build after the deadline nor keeps the lock past a cancel. "late"
+ * when the deadline comes first.
  */
 async function sample(deadline: number, signal: AbortSignal) {
 	const timer = new AbortController();
 	const stop = () => timer.abort();
 	signal.addEventListener("abort", stop, { once: true });
+	const measure = async () => {
+		const [room, held] = await Promise.all([memory_headroom(), own_use()]);
+		return "unmeasured" in room ? room : { ...room, held };
+	};
 	try {
 		const room = await Promise.race([
-			memory_headroom(),
+			measure(),
 			wait(Math.max(0, deadline - performance.now()), "late" as const, {
 				signal: timer.signal,
 			}).catch(() => "late" as const),
@@ -286,20 +292,23 @@ export async function enter_build_gate(
 						release();
 						return unmeasured(room);
 					}
-					const small = room.ceiling.limit < need;
-					// Under a limit below one build's need, no wait makes room for it; a
-					// build then starts only with most of that limit free.
-					const want = small ? room.ceiling.limit * share : need;
+					// This process holds its own memory for the whole wait, so a limit
+					// that leaves less than one build's need beside it never makes room
+					// for that build; a build then starts once most of the rest is free.
+					const left = room.ceiling.limit - room.held;
+					const small = left < need;
+					const want = small ? left * share : need;
+					const limit_left = `${gib(room.ceiling.limit)} GiB memory limit at ${room.ceiling.source} leaves ${gib(left)} GiB beside the ${gib(room.held)} GiB this process holds, less than one full build's ${gib(need)} GiB`;
 					if (room.available >= want) {
 						small_note = small
-							? `The memory limit under ${room.ceiling.source} is ${gib(room.ceiling.limit)} GiB, less than the ${gib(need)} GiB one full build of a large repository can need, so CodeGraph started this build once ${percent} of that limit (${gib(want)} GiB) was free; a large build here can run out of memory.`
+							? `The ${limit_left}, so CodeGraph started this build once ${percent} of that (${gib(want)} GiB) was free; a large build here can run out of memory.`
 							: undefined;
 						break;
 					}
 					const first_shortfall = shortfall === undefined;
 					shortfall = `${gib(room.available)} GiB of memory is free under ${room.source} (limit ${gib(room.limit)} GiB, ${gib(room.used)} GiB in use apart from page cache), and ${
 						small
-							? `under the ${gib(room.ceiling.limit)} GiB limit at ${room.ceiling.source}, less than one full build's ${gib(need)} GiB, a build starts once ${percent} of that limit (${gib(want)} GiB) is free`
+							? `the ${limit_left}, so a build starts once ${percent} of that (${gib(want)} GiB) is free`
 							: `one full build needs ${gib(need)} GiB`
 					}`;
 					if (first_shortfall)

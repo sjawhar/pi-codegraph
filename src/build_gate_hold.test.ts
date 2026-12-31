@@ -103,7 +103,7 @@ describe.skipIf(process.platform !== "linux")(
 			expect(lock_free()).toBe(true);
 		}, 60_000);
 
-		test("given a call cancelled while its flock(1) has taken the lock and stopped: should leave the lock free and no stale record", async () => {
+		test("given a call cancelled while its flock(1) has taken the lock and stopped: should answer only with the lock free and no stale record", async () => {
 			const dir = fake_cli(BUILD_CLI);
 			const [a] = checkouts(dir, "a");
 			const real = on_path("flock");
@@ -135,10 +135,11 @@ describe.skipIf(process.platform !== "linux")(
 				});
 				cancel.abort();
 				expect((await pending).stdout_head).toMatch(/cancelled/);
-				// The call answers at once; the gate then kills and reaps flock(1) and
-				// runs its flock -n before it lets go. That took 1.3 s at load average
-				// 116 and more than 3 s at 100 to 133, so the wait is a hang guard.
-				await until("the lock is still held", lock_free, 15_000);
+				// The call answers only once the gate has killed and reaped flock(1),
+				// run its flock -n and closed its descriptor: a competing flock -n
+				// takes the lock at once.
+				expect(lock_free()).toBe(true);
+				expect(existsSync(`/proc/${stopped}`)).toBe(false);
 				expect(readFileSync(BUILD_GATE.lock_path, "utf8")).toBe("");
 				expect(edges(dir)).toEqual([]);
 			} finally {

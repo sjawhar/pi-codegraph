@@ -214,14 +214,20 @@ export const level = (max: number, current: number, dirty = 0): Level => ({
 
 /**
  * Points MEMORY_SOURCES at a fixture in `dir`: a cgroup2 mount rooted at
- * `mount_root`, a process whose /proc/self/cgroup names `membership`, a
- * /proc/meminfo of 64 GiB with 48 GiB available, and `levels`, keyed by path
- * below the mount ("" is the mount's own root). Returns the mount point.
+ * `mount_root`, a process whose /proc/self/cgroup names `membership` and whose
+ * /proc/self/status gives it `held` bytes of anonymous memory (none by
+ * default), a /proc/meminfo of 64 GiB with 48 GiB available, and `levels`,
+ * keyed by path below the mount ("" is the mount's own root). Returns the
+ * mount point.
  */
 export function cgroup_fixture(
 	dir: string,
 	levels: Readonly<Record<string, Level>>,
-	where: { readonly membership?: string; readonly mount_root?: string } = {},
+	where: {
+		readonly membership?: string;
+		readonly mount_root?: string;
+		readonly held?: number;
+	} = {},
 ) {
 	const root = join(dir, "cgroup");
 	const proc = join(dir, "proc");
@@ -233,6 +239,10 @@ export function cgroup_fixture(
 	writeFileSync(
 		join(proc, "self", "mountinfo"),
 		`25 1 8:1 / / rw - ext4 /dev/root rw\n30 25 0:26 ${where.mount_root ?? "/"} ${root} rw,nosuid - cgroup2 cgroup2 rw\n`,
+	);
+	writeFileSync(
+		join(proc, "self", "status"),
+		`VmRSS:\t${(where.held ?? 0) / 1024} kB\nRssAnon:\t${(where.held ?? 0) / 1024} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\n`,
 	);
 	writeFileSync(
 		join(proc, "meminfo"),
