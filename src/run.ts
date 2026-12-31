@@ -105,6 +105,16 @@ export const run_codegraph = (
 		run_cli(cli_args, cli_cwd, cli_signal, { ...options, report });
 	const config = process.env.CODEGRAPH_SHARED_CONFIG;
 	if (config && args[0] !== "unlock" && !signal?.aborted) {
+		// As run_cli would refuse it, before status or prepare runs for it.
+		const project = project_dir(args, cwd);
+		if (project && "refused" in project) {
+			return Promise.resolve({
+				stdout_head: project.refused,
+				stderr: "",
+				exit_code: -1,
+				temp_file_path: "",
+			});
+		}
 		return run_with_shared_index(run, args, cwd, config, signal);
 	}
 	return run(args, cwd, signal);

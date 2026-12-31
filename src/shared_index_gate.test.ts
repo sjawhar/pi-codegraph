@@ -3,9 +3,11 @@
  * is not a full build, and every other init or index still passes the gate.
  */
 
+import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { GENERATION, setup } from "../test/shared_index_fixture";
 import { BUILD_GATE } from "./build_gate";
+import { run_codegraph } from "./run";
 import { hold_lock, reset_gate } from "./test_gate";
 
 afterEach(reset_gate);
@@ -66,6 +68,31 @@ describe.skipIf(process.platform !== "linux")(
 			}).toEqual({
 				refused: true,
 				calls: [["status", ws.root, "--json"]],
+			});
+		});
+	},
+);
+
+describe.skipIf(process.platform === "win32")(
+	"the runner's directory check on the shared path",
+	() => {
+		test.each([
+			"init",
+			"index",
+		])("given a shared configuration and a missing directory to %s: should refuse the call before any command runs", async (action) => {
+			const ws = setup();
+			const missing = join(ws.dir, "missing");
+			expect({
+				result: await run_codegraph([action, missing], ws.dir, ws.signal),
+				calls: ws.calls(),
+			}).toEqual({
+				result: {
+					stdout_head: `CodeGraph did not run ${action}: ${missing} is not an existing directory.`,
+					stderr: "",
+					exit_code: -1,
+					temp_file_path: "",
+				},
+				calls: [],
 			});
 		});
 	},
