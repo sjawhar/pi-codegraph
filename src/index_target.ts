@@ -24,6 +24,8 @@ import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 
 export const INDEX_DATABASE = "codegraph.db";
 export const OVERLAY_DATABASE = /^overlay-[a-f0-9]{64}\.db$/;
+// A retirement that has not finished or rolled back leaves this beside the database.
+const RETIREMENT_MARKER = `${INDEX_DATABASE}.retirement`;
 const OVERLAY_FILE = /^overlay-[a-f0-9]{64}\.db(?:-wal|-shm)?$/;
 const DEFAULT_DIR = ".codegraph";
 const POSITIONAL_PATHS = ["init", "index", "sync", "status", "unlock"];
@@ -298,6 +300,15 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 	return databases.map(({ file }) => file);
 }
 
+// CodeGraph must decide a pending retirement, with or without its database.
+async function holds_index(directory: string, signal: AbortSignal) {
+	if ((await assert_local_data(directory, signal)).includes(INDEX_DATABASE))
+		return true;
+	return (
+		(await optional_stat(join(directory, RETIREMENT_MARKER))) !== undefined
+	);
+}
+
 function relativize_file_args(args: string[], root: string) {
 	const action = args[0];
 	const file_args: number[] = [];
@@ -385,20 +396,14 @@ export async function prepare_index_target(
 		const candidates: string[] = [];
 		for (const root of ancestors(physical_start)) {
 			signal.throwIfAborted();
-			if (
-				root === worktree &&
-				(await assert_local_data(reserved, signal)).includes(INDEX_DATABASE)
-			)
+			if (root === worktree && (await holds_index(reserved, signal)))
 				candidates.push(reserved);
 			const configured = await default_directory(root);
 			for (const name of configured === DEFAULT_DIR
 				? [configured]
 				: [configured, DEFAULT_DIR]) {
 				const legacy = join(root, name);
-				if (
-					legacy !== reserved &&
-					(await assert_local_data(legacy, signal)).includes(INDEX_DATABASE)
-				)
+				if (legacy !== reserved && (await holds_index(legacy, signal)))
 					candidates.push(legacy);
 			}
 			if (root === worktree) break;

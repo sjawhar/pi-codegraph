@@ -1,9 +1,11 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
 	ANSWER,
 	GENERATION,
+	linked_checkout,
 	PREVIOUS,
 	setup,
 } from "../test/shared_index_fixture";
@@ -12,6 +14,11 @@ import { run_codegraph } from "./run";
 afterEach(() => {
 	vi.unstubAllEnvs();
 });
+
+// The worktree index's isolated root: a temporary link to the checkout.
+const ALIAS = expect.stringMatching(
+	/pi-codegraph-root-[^/]+\/nested checkout$/,
+);
 
 function retirement_marker(root: string) {
 	const index = join(root, ".codegraph");
@@ -185,6 +192,120 @@ describe.skipIf(process.platform === "win32")(
 				"status",
 				"query",
 			]);
+		});
+
+		test.each([
+			{
+				checkout: "linked",
+				config: "set",
+				action: "query",
+				args: ["query", "symbol"],
+				cli: ["query", "symbol", "--path", ALIAS],
+				failure: "Search failed",
+			},
+			{
+				checkout: "linked",
+				config: "unset",
+				action: "query",
+				args: ["query", "symbol"],
+				cli: ["query", "symbol", "--path", ALIAS],
+				failure: "Search failed",
+			},
+			{
+				checkout: "linked",
+				config: "set",
+				action: "sync",
+				args: ["sync"],
+				cli: ["sync", ALIAS],
+				failure: "Failed to sync",
+			},
+			{
+				checkout: "ordinary",
+				config: "unset",
+				action: "query",
+				args: ["query", "symbol"],
+				cli: ["query", "symbol"],
+				failure: "Search failed",
+			},
+		])("given a retirement marker without a database in a $checkout checkout, the shared config $config and a $action action: should return the CLI's retirement diagnostic", async ({
+			checkout,
+			config,
+			args,
+			cli,
+			failure,
+		}) => {
+			const ws = setup();
+			if (checkout === "linked") linked_checkout(ws.dir, ws.root);
+			if (config === "unset") vi.stubEnv("CODEGRAPH_SHARED_CONFIG", undefined);
+			const index = retirement_marker(realpathSync(ws.root));
+			const result = await run_codegraph(args, ws.root, ws.signal);
+			expect({ result, calls: ws.calls() }).toEqual({
+				result: {
+					stdout_head: "",
+					stderr: `✗ ${failure}: Legacy CodeGraph database state is unknown at ${join(index, "codegraph.db")}: retirement rollback is incomplete\n`,
+					exit_code: 1,
+					temp_file_path: expect.any(String),
+				},
+				calls: config === "set" ? [["status", ws.root, "--json"], cli] : [cli],
+			});
+		});
+
+		test("given a linked worktree subdirectory with a retirement marker and a worktree database above it: should return the nearer retirement diagnostic", async () => {
+			const ws = setup();
+			linked_checkout(ws.dir, ws.root);
+			vi.stubEnv("CODEGRAPH_SHARED_CONFIG", undefined);
+			const root = realpathSync(ws.root);
+			mkdirSync(join(root, ".codegraph"));
+			const db = new DatabaseSync(join(root, ".codegraph", "codegraph.db"));
+			db.exec("CREATE TABLE nodes (id INTEGER)");
+			db.close();
+			const subdir = join(root, "src");
+			mkdirSync(subdir);
+			const index = retirement_marker(subdir);
+			const result = await run_codegraph(
+				["query", "symbol"],
+				subdir,
+				ws.signal,
+			);
+			expect({ result, calls: ws.calls() }).toEqual({
+				result: {
+					stdout_head: "",
+					stderr: `✗ Search failed: Legacy CodeGraph database state is unknown at ${join(index, "codegraph.db")}: retirement rollback is incomplete\n`,
+					exit_code: 1,
+					temp_file_path: expect.any(String),
+				},
+				calls: [
+					[
+						"query",
+						"symbol",
+						"--path",
+						expect.stringMatching(/pi-codegraph-root-[^/]+\/src$/),
+					],
+				],
+			});
+		});
+
+		test.each([
+			"set",
+			"unset",
+		])("given a linked worktree with neither database nor retirement marker and the shared config %s: should report that CodeGraph is not initialized", async (config) => {
+			const ws = setup();
+			linked_checkout(ws.dir, ws.root);
+			if (config === "unset") vi.stubEnv("CODEGRAPH_SHARED_CONFIG", undefined);
+			const result = await run_codegraph(
+				["query", "symbol"],
+				ws.root,
+				ws.signal,
+			);
+			expect({ result, calls: ws.calls() }).toEqual({
+				result: {
+					stdout_head: `Error: CodeGraph is not initialized in linked worktree ${realpathSync(ws.root)}. Run the CodeGraph tool's init action for this worktree.`,
+					stderr: "",
+					exit_code: -1,
+					temp_file_path: "",
+				},
+				calls: config === "set" ? [["status", ws.root, "--json"]] : [],
+			});
 		});
 	},
 );
