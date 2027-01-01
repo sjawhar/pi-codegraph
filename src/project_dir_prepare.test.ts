@@ -1,6 +1,7 @@
 import {
 	mkdirSync,
 	readdirSync,
+	realpathSync,
 	renameSync,
 	symlinkSync,
 	unlinkSync,
@@ -18,8 +19,10 @@ import { run_codegraph } from "./run";
 import { BUILD_CLI, edges, fake_cli, reset_gate } from "./test_gate";
 
 // The test moves directories just as the runner has prepared the CLI's
-// arguments, before it reads the identity of the directory they name.
+// arguments, before it reads the identity of the directory they name; or, with
+// `before`, once the call has read its context and before the runner prepares.
 const prepared = vi.hoisted(() => ({
+	before: undefined as (() => void) | undefined,
 	hook: undefined as (() => void) | undefined,
 }));
 vi.mock("./index_target", async (actual) => {
@@ -29,6 +32,7 @@ vi.mock("./index_target", async (actual) => {
 		prepare_index_target: async (
 			...args: Parameters<typeof real.prepare_index_target>
 		) => {
+			prepared.before?.();
 			const target = await real.prepare_index_target(...args);
 			prepared.hook?.();
 			return target;
@@ -37,6 +41,7 @@ vi.mock("./index_target", async (actual) => {
 });
 
 afterEach(async () => {
+	prepared.before = undefined;
 	prepared.hook = undefined;
 	await reset_gate();
 });
@@ -88,6 +93,59 @@ describe.skipIf(process.platform === "win32")(
 				expect(edges(dir)).toEqual([]);
 				expect(readdirSync(worktree)).toEqual(["unrelated.ts"]);
 				expect(readdirSync(`${worktree}-moved`)).toEqual([".git"]);
+			});
+	},
+);
+
+// Prints the checkout the CLI's --path names, and its data directory, as the
+// kernel resolves them while the CLI runs.
+const WHERE_CLI = `const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const root = fs.realpathSync(args[args.indexOf('--path') + 1]);
+console.log(JSON.stringify({ root, data: path.join(root, process.env.CODEGRAPH_DIR ?? '.codegraph') }));`;
+
+describe.skipIf(process.platform === "win32")(
+	"a call's checkout link re-pointed while the runner prepares a query",
+	() => {
+		// The call reads its checkout's physical root with its context. The link
+		// points back before the spawn, so the checkout's identity still matches,
+		// and only the runner's own resolution could pick the other worktree.
+		for (const repointed of [true, false])
+			test(`given a linked worktree with an index named through a link${repointed ? ", re-pointed at another indexed linked worktree after the call read its context and back before the spawn" : " (control)"}: should query the worktree the call began with`, async () => {
+				const dir = fake_cli(WHERE_CLI);
+				const indexed = (name: string) => {
+					const parent = join(dir, name);
+					mkdirSync(parent);
+					const { worktree, link } = linked_worktree(parent);
+					mkdirSync(join(worktree, ".codegraph"));
+					writeFileSync(join(worktree, ".codegraph", "codegraph.db"), "");
+					return { worktree: realpathSync(worktree), link };
+				};
+				const first = indexed("first");
+				const second = indexed("second");
+				const point = (target: string) => {
+					unlinkSync(first.link);
+					symlinkSync(target, first.link);
+				};
+				if (repointed) {
+					prepared.before = () => point(second.worktree);
+					prepared.hook = () => point(first.worktree);
+				}
+				const result = await run_codegraph(
+					["query", "symbol", "--path", first.link],
+					dir,
+				);
+				expect({
+					exit: result.exit_code,
+					where: JSON.parse(result.stdout_head),
+				}).toEqual({
+					exit: 0,
+					where: {
+						root: first.worktree,
+						data: join(first.worktree, ".codegraph"),
+					},
+				});
 			});
 	},
 );
