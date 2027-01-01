@@ -330,10 +330,10 @@ export async function prepare_index_target(
 	const action = args[0];
 	const { explicit, positional, path_slot } = request;
 	const start = checkout_root ?? request.root;
-	// The call's checkout as the call read it, shared or not; a changed one is
-	// refused before each spawn.
+	// The call's checkout as the call read it, shared or not, if it existed
+	// then; a changed one is refused before each spawn.
 	const physical_start =
-		context.checkout?.root === start
+		context.checkout?.root === start && context.checkout.dev !== undefined
 			? context.checkout.physical
 			: await realpath(start).catch(() => start);
 	const worktree = await linked_root(physical_start, signal);

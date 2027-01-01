@@ -147,6 +147,32 @@ describe.skipIf(process.platform === "win32")(
 					},
 				});
 			});
+
+		// The call's context finds nothing at the link's path, so it records no
+		// identity; the runner must resolve the link the call then names.
+		test("given a link to a linked worktree with no index, made inside an indexed checkout after the call read its context: should refuse, not query the outer checkout", async () => {
+			vi.stubEnv("CODEGRAPH_SHARED_CONFIG", undefined);
+			const dir = fake_cli(WHERE_CLI);
+			const outer = join(dir, "outer");
+			mkdirSync(join(outer, ".codegraph"), { recursive: true });
+			writeFileSync(join(outer, ".codegraph", "codegraph.db"), "");
+			const { worktree } = linked_worktree(dir);
+			const link = join(outer, "link");
+			prepared.before = () => symlinkSync(worktree, link);
+			const result = await run_codegraph(
+				["query", "symbol", "--path", link],
+				dir,
+			);
+			expect({
+				exit: result.exit_code,
+				stdout: result.stdout_head,
+			}).toEqual({
+				exit: -1,
+				stdout: expect.stringContaining(
+					`CodeGraph is not initialized in linked worktree ${realpathSync(worktree)}.`,
+				),
+			});
+		});
 	},
 );
 
