@@ -12,8 +12,9 @@ afterEach(() => {
 
 const GUIDANCE = /^base-missing: no usable shared base/;
 
-// The rows of the CodeGraph refusal contract (sjawhar/codegraph #9 at 20b92f5a)
-// that the adapter reads. Each fixture reply is the fork CLI's own form.
+// The rows of the CodeGraph refusal contract (sjawhar/codegraph #9 at 20b92f5a,
+// and the s1 status fix marked below) that the adapter reads. Each fixture
+// reply is the fork CLI's own form.
 describe.skipIf(process.platform === "win32")(
 	"CodeGraph refusal contract",
 	() => {
@@ -116,6 +117,76 @@ describe.skipIf(process.platform === "win32")(
 					["status", ws.root, "--json"],
 					[action, ws.root],
 					["status", ws.root, "--json"],
+				],
+			});
+		});
+
+		// The s1 status fix (fork commit 2457fb580, not yet on #9's head
+		// 20b92f5a) reports the same checkout listed with no base, and prints the
+		// source list's failure on stderr beside the JSON.
+		test.each([
+			"search",
+			"init",
+			"sync",
+			"index",
+			"status",
+		])("given status --json that reports a checkout without bucket provenance as listed and base-missing beside a stderr line, the %s action and a prepare that finds no base: should prepare on the shared config's directory and give base-missing guidance with no init or build", async (action) => {
+			const ws = setup();
+			const forms = contract_forms(ws);
+			contract_cli(ws, {
+				"status --json": [forms.listed_no_provenance_status],
+			});
+			ws.prepare_result(3, "", "fixture store has no base");
+			const result = await ws.run({ action });
+			expect({
+				exit: result.exit,
+				guidance: GUIDANCE.test(result.text),
+				calls: ws.calls(),
+			}).toEqual({
+				exit: 0,
+				guidance: true,
+				calls: [
+					["status", ws.root, "--json"],
+					["prepare", "--checkout", ws.root, "--store", ws.store],
+				],
+			});
+		});
+
+		test.each([
+			{
+				action: "search",
+				refused: (root: string) => ["query", "symbol", "--path", root],
+			},
+			{ action: "status", refused: (root: string) => ["status", root] },
+		])("given cached readiness, a $action refused for a checkout without bucket provenance and a recheck that reports it listed and base-missing beside a stderr line: should prepare once on the shared config's directory and give base-missing guidance with no init", async ({
+			action,
+			refused,
+		}) => {
+			const ws = setup();
+			const forms = contract_forms(ws);
+			contract_cli(ws, {
+				"status --json": [
+					forms.shared_status("ready"),
+					forms.listed_no_provenance_status,
+				],
+				query: [{ stdout: ANSWER }, forms.listed_no_provenance_query],
+				status: [forms.listed_no_provenance_plain_status],
+			});
+			expect(await ws.run()).toEqual({ text: ANSWER, exit: 0 });
+			const warmed = ws.calls().length;
+			ws.prepare_result(3, "", "fixture store has no base");
+			const result = await ws.run({ action });
+			expect({
+				exit: result.exit,
+				guidance: GUIDANCE.test(result.text),
+				calls: ws.calls().slice(warmed),
+			}).toEqual({
+				exit: 0,
+				guidance: true,
+				calls: [
+					refused(ws.root),
+					["status", ws.root, "--json"],
+					["prepare", "--checkout", ws.root, "--store", ws.store],
 				],
 			});
 		});

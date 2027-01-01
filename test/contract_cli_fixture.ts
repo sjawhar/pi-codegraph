@@ -11,9 +11,10 @@ const ENGINE = "b".repeat(64);
 const REPO = "github.com/example/project";
 
 // Each form below is what sjawhar/codegraph 20b92f5a (PR #9) printed in a run
-// of its built CLI on a synthetic checkout, with the paths replaced. The rows
-// are the refusal contract's: a status fault, an unreadable source list, a
-// source list without bucket provenance, and a listed checkout with no base.
+// of its built CLI on a synthetic checkout, with the paths replaced; the last
+// three are the s1 status fix's (2457fb580). The rows are the refusal
+// contract's: a status fault, an unreadable source list, a source list without
+// bucket provenance, and a listed checkout with no base.
 const SOURCES_FAILED =
 	"codegraph-bases sources failed: fixture bucket unavailable\n";
 const INIT_INTRO = "┌  Initializing CodeGraph\n";
@@ -117,5 +118,21 @@ export function contract_forms(ws: Workspace) {
 			exit: 1,
 		},
 		no_base_plain_status: { stdout: `⚠ ${NO_BASE}\n` },
+		// The s1 status fix (fork commit 2457fb580, not yet on #9's head
+		// 20b92f5a) reports a checkout without bucket provenance as listed with no
+		// base, in status and in reads. The forms above stay: the adapter reads
+		// both.
+		listed_no_provenance_status: {
+			stdout: report(shared("base-missing")),
+			stderr: SOURCES_FAILED,
+		},
+		listed_no_provenance_plain_status: {
+			stdout: `⚠ ${NO_PROVENANCE}\n`,
+			stderr: SOURCES_FAILED,
+		},
+		listed_no_provenance_query: {
+			stderr: `${SOURCES_FAILED}✗ Search failed: ${NO_PROVENANCE}\n`,
+			exit: 1,
+		},
 	};
 }
