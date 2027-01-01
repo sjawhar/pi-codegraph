@@ -147,7 +147,11 @@ console.log(`,
 				expect(result.text).toContain(join(ws.root, name));
 			});
 
-			// Mutation: decide memory admission from process.env's directory.
+			// The init builds in the empty directory CODEGRAPH_DIR names, so it must
+			// wait for memory; the builder's `status --json` says which directory is
+			// initialized. Mutations: read CODEGRAPH_DIR from process.env in the
+			// context or in the directory selection (the mise row builds); ignore
+			// CODEGRAPH_DIR in the directory selection (both rows build).
 			test.each([
 				{ source: "the session" },
 				{ source: "mise" },
@@ -167,11 +171,16 @@ console.log(`,
 					`const fs = require('node:fs');
 const path = require('node:path');
 const target = path.join(process.argv[3], process.env.CODEGRAPH_DIR ?? '.codegraph');
-if (!fs.existsSync(path.join(target, 'codegraph.db'))) {
-  fs.mkdirSync(target, { recursive: true });
-  fs.writeFileSync(path.join(target, 'build-started'), '');
-}
-console.log('init ran');`,
+const initialized = fs.existsSync(path.join(target, 'codegraph.db'));
+if (process.argv[2] === 'status') {
+  console.log(JSON.stringify({ initialized, indexPath: target }));
+} else {
+  if (!initialized) {
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, 'build-started'), '');
+  }
+  console.log('init ran');
+}`,
 				);
 				const name = ".alternate";
 				mise_shim(
@@ -181,7 +190,12 @@ console.log('init ran');`,
 				);
 				if (source === "the session") vi.stubEnv("CODEGRAPH_DIR", name);
 				BUILD_GATE.lock_path = join(ws.dir, "build.lock");
+				// Memory for no build, whatever the pod has free: under a limit that
+				// leaves less than headroom_bytes, the gate starts a build once
+				// small_limit_share of what it leaves is free, and free memory never
+				// reaches twice that. reset_gate restores both settings.
 				BUILD_GATE.headroom_bytes = 2 ** 60;
+				BUILD_GATE.small_limit_share = 2;
 				BUILD_GATE.wait_ms = 800;
 				BUILD_GATE.poll_ms = 50;
 				const result = await run_codegraph(
