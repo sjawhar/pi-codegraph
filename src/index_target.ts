@@ -460,13 +460,17 @@ export async function prepare_index_target(
 	const directories: string[] = [];
 	for (const root of ancestors(start)) {
 		signal.throwIfAborted();
-		const directory = join(root, await default_directory(root, context));
+		const name = await default_directory(root, context);
+		const directory = join(root, name);
 		if (exact) return { args, directory };
-		if (await retirement_pending(directory)) {
+		// Looked up in the checkout the call read. If the call recorded its
+		// identity, the CLI's path names it again at the spawn or is refused.
+		const checked = join(root === start ? physical_start : root, name);
+		if (await retirement_pending(checked)) {
 			directories.push(directory);
 			continue;
 		}
-		const db = await optional_stat(join(directory, INDEX_DATABASE), true);
+		const db = await optional_stat(join(checked, INDEX_DATABASE), true);
 		if (db?.isFile() && db.size >= 100) directories.push(directory);
 	}
 	if (directories.length < 2 && action !== "unlock")

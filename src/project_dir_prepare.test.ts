@@ -8,8 +8,11 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { call_context } from "./call_context";
 import type * as index_target from "./index_target";
+import { prepare_index_target } from "./index_target";
 import {
 	type ProjectDir,
 	project_dir,
@@ -173,6 +176,51 @@ describe.skipIf(process.platform === "win32")(
 				),
 			});
 		});
+	},
+);
+
+describe.skipIf(process.platform === "win32")(
+	"a plain checkout's link re-pointed while the runner selects its index",
+	() => {
+		// The CLI looks for the index under the path as written. The link points
+		// back before the spawn, where the checkout's identity is checked, so the
+		// CLI then finds the index of the checkout the call read. The fork honours
+		// a pending retirement's marker only on Linux.
+		for (const [held, action] of [
+			["an index", "sync"],
+			["an index", "query"],
+			["only a pending retirement's marker", "sync"],
+		] as const)
+			for (const repointed of [true, false])
+				test.skipIf(held !== "an index" && process.platform !== "linux")(
+					`given a checkout with ${held}, not a linked worktree, named through a link in a ${action}${repointed ? ", with the link re-pointed at a checkout with no index after the call read its context" : " (control)"}: should select the index directory under the link`,
+					async () => {
+						vi.stubEnv("CODEGRAPH_SHARED_CONFIG", undefined);
+						const dir = fake_cli(WHERE_CLI);
+						const data = join(dir, "first", ".codegraph");
+						mkdirSync(data, { recursive: true });
+						if (held === "an index") {
+							const db = new DatabaseSync(join(data, "codegraph.db"));
+							db.exec("CREATE TABLE nodes(n INTEGER)");
+							db.close();
+						} else writeFileSync(join(data, "codegraph.db.retirement"), "");
+						mkdirSync(join(dir, "second"));
+						const link = join(dir, "link");
+						symlinkSync(join(dir, "first"), link);
+						const args =
+							action === "sync"
+								? ["sync", link]
+								: ["query", "symbol", "--path", link];
+						const signal = new AbortController().signal;
+						const context = await call_context(args, dir, process.env, signal);
+						if (repointed) {
+							unlinkSync(link);
+							symlinkSync(join(dir, "second"), link);
+						}
+						const target = await prepare_index_target(args, context, signal);
+						expect(target.directory).toBe(join(link, ".codegraph"));
+					},
+				);
 	},
 );
 
