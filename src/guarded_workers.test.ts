@@ -91,7 +91,11 @@ function fixture(worker: Worker, guarded = true, checkout?: string, cli = "") {
 	const start = async (prelude = ""): Promise<unknown> => {
 		if (worker === "probe") {
 			const args = ["unlock", nested];
-			const context = await call_context(args, dir, process.env, abort.signal);
+			// A call without the shared configuration, as another session's: a
+			// shared unlock takes a ready overlay's directory and opens no legacy
+			// database.
+			const env = { ...process.env, CODEGRAPH_SHARED_CONFIG: undefined };
+			const context = await call_context(args, dir, env, abort.signal);
 			return (await prepare_index_target(args, context, abort.signal))
 				.directory;
 		}
@@ -234,6 +238,15 @@ describe.skipIf(process.platform !== "linux")("legacy SQLite workers", () => {
 		const status = () =>
 			JSON.parse(run_overlay_fixture(ws.launcher, "status", shared.root));
 		expect(status()).toMatchObject({ initialized: false });
+		// The overlay is ready before the worker opens the legacy database.
+		run_overlay_fixture(ws.launcher, "init", shared.root);
+		expect(status()).toMatchObject({
+			mode: "shared",
+			state: "ready",
+			initialized: true,
+		});
+		expect(await shared.run()).toEqual({ exit: 0, text: answer });
+		expect(identities()).toEqual(original);
 		const after_open = ws.barrier("AFTER_OPEN");
 		const after_wal = ws.barrier("AFTER_WAL_OPEN");
 		const done = ws.start();
@@ -244,12 +257,7 @@ describe.skipIf(process.platform !== "linux")("legacy SQLite workers", () => {
 				throw new Error(
 					`Exited before opening SQLite: ${JSON.stringify(await done)}`,
 				);
-			run_overlay_fixture(ws.launcher, "init", shared.root);
-			expect(status()).toMatchObject({
-				mode: "shared",
-				state: "ready",
-				initialized: true,
-			});
+			// The ready overlay answers while the worker holds the legacy database.
 			expect(await shared.run()).toEqual({ exit: 0, text: answer });
 			expect(identities()).toEqual(original);
 			expect(database_descriptors(pid, ws.dev, ws.ino)).toBe(1);

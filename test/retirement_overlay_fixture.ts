@@ -2,9 +2,10 @@ import { spawnSync } from "node:child_process";
 import { expect } from "vitest";
 import { GENERATION, OVERLAY } from "./shared_index_fixture";
 
-// Fork init takes the index-directory lock exclusively to verify ownership.
-// This fixture creates a separate SQLite overlay without taking that lock, so
-// the test can publish and query it while a legacy connection is paused.
+// Fork init takes the index-directory lock exclusively to verify ownership and
+// needs the whole fork build, so a unit test cannot run it. This fixture makes
+// a ready SQLite overlay without taking that lock, before a legacy worker opens
+// the database, and answers queries from it while that worker is paused.
 export function retirement_overlay_cli(answer: string, store: string) {
 	return `
 const fs = require("node:fs");
