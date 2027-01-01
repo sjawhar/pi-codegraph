@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
 	contract_cli,
@@ -171,6 +172,85 @@ describe.skipIf(process.platform === "win32")(
 				],
 				query: [{ stdout: ANSWER }, forms.listed_no_provenance_query],
 				status: [forms.listed_no_provenance_plain_status],
+			});
+			expect(await ws.run()).toEqual({ text: ANSWER, exit: 0 });
+			const warmed = ws.calls().length;
+			ws.prepare_result(3, "", "fixture store has no base");
+			const result = await ws.run({ action });
+			expect({
+				exit: result.exit,
+				guidance: GUIDANCE.test(result.text),
+				calls: ws.calls().slice(warmed),
+			}).toEqual({
+				exit: 0,
+				guidance: true,
+				calls: [
+					refused(ws.root),
+					["status", ws.root, "--json"],
+					["prepare", "--checkout", ws.root, "--store", ws.store],
+				],
+			});
+		});
+
+		// The status fix's cases A and F: status names the shared config's own
+		// store field, a path outside the config's directory, and the text is
+		// shorter. prepare still names the config's directory.
+		test.each(
+			(["A", "F"] as const).flatMap((form) =>
+				["search", "init", "sync", "index", "status"].map((action) => ({
+					form,
+					action,
+				})),
+			),
+		)("given status --json in the form of case $form that reports a listed checkout base-missing with a store outside the shared config's directory, the $action action and a prepare that finds no base: should prepare on the shared config's directory and give base-missing guidance with no init or build", async ({
+			form,
+			action,
+		}) => {
+			const ws = setup();
+			const forms = contract_forms(ws);
+			expect([forms.config_store, dirname(forms.config_store)]).not.toContain(
+				ws.store,
+			);
+			contract_cli(ws, {
+				"status --json": [forms.listed_no_base[form].status],
+			});
+			ws.prepare_result(3, "", "fixture store has no base");
+			const result = await ws.run({ action });
+			expect({
+				exit: result.exit,
+				guidance: GUIDANCE.test(result.text),
+				calls: ws.calls(),
+			}).toEqual({
+				exit: 0,
+				guidance: true,
+				calls: [
+					["status", ws.root, "--json"],
+					["prepare", "--checkout", ws.root, "--store", ws.store],
+				],
+			});
+		});
+
+		test.each(
+			(["A", "F"] as const).flatMap((form) => [
+				{
+					form,
+					action: "search",
+					refused: (root: string) => ["query", "symbol", "--path", root],
+				},
+				{ form, action: "status", refused: (root: string) => ["status", root] },
+			]),
+		)("given cached readiness, a $action refused in the form of case $form and a recheck that reports the checkout listed and base-missing with a store outside the shared config's directory: should prepare once on the shared config's directory and give base-missing guidance with no init", async ({
+			form,
+			action,
+			refused,
+		}) => {
+			const ws = setup();
+			const forms = contract_forms(ws);
+			const listed = forms.listed_no_base[form];
+			contract_cli(ws, {
+				"status --json": [forms.shared_status("ready"), listed.status],
+				query: [{ stdout: ANSWER }, listed.query],
+				status: [listed.plain_status],
 			});
 			expect(await ws.run()).toEqual({ text: ANSWER, exit: 0 });
 			const warmed = ws.calls().length;

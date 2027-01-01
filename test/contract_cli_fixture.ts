@@ -11,8 +11,8 @@ const ENGINE = "b".repeat(64);
 const REPO = "github.com/example/project";
 
 // Each form below is what sjawhar/codegraph 20b92f5a (PR #9) printed in a run
-// of its built CLI on a synthetic checkout, with the paths replaced; the last
-// three are the s1 status fix's (2457fb580). The rows are the refusal
+// of its built CLI on a synthetic checkout, with the paths replaced; the
+// listed ones are the s1 status fix's (2457fb580). The rows are the refusal
 // contract's: a status fault, an unreadable source list, a source list without
 // bucket provenance, and a listed checkout with no base.
 const SOURCES_FAILED =
@@ -74,6 +74,18 @@ export function contract_forms(ws: Workspace) {
 		state,
 	});
 	const unreadable = `Expected repositories array in ${config}`;
+	// In the status fix's cases A and F, status names the shared config's own
+	// store field, which can be any path: here one outside the config's
+	// directory.
+	const config_store = join(ws.dir, "consumer", "a".repeat(64));
+	const listed_no_base = (stderr: string) => ({
+		status: {
+			stdout: report({ ...shared("base-missing"), store: config_store }),
+			stderr,
+		},
+		plain_status: { stdout: `⚠ ${NO_BASE}\n`, stderr },
+		query: { stderr: `${stderr}✗ Search failed: ${NO_BASE}\n`, exit: 1 },
+	});
 	return {
 		config,
 		shared_status: (state: string): Reply => ({
@@ -133,6 +145,14 @@ export function contract_forms(ws: Workspace) {
 		listed_no_provenance_query: {
 			stderr: `${SOURCES_FAILED}✗ Search failed: ${NO_PROVENANCE}\n`,
 			exit: 1,
+		},
+		config_store,
+		// The status fix's cases A and F: a listed checkout with no base and the
+		// shorter text, with nothing on stderr (A) or the source list's failure
+		// there (F).
+		listed_no_base: {
+			A: listed_no_base(""),
+			F: listed_no_base(SOURCES_FAILED),
 		},
 	};
 }
