@@ -23,6 +23,7 @@ export {
 	linked_checkout,
 	OVERLAY,
 	PREVIOUS,
+	retirement_marker,
 	SHARED_STATUS,
 	STOCK_READ_REFUSAL,
 	setup,
@@ -226,4 +227,12 @@ function linked_checkout(dir: string, root: string) {
 		"fixture",
 	);
 	git("worktree", "add", "--detach", root);
+}
+
+// A retirement that has not finished or rolled back, as Legion leaves it.
+function retirement_marker(root: string) {
+	const index = join(root, ".codegraph");
+	mkdirSync(index);
+	writeFileSync(join(index, "codegraph.db.retirement"), "");
+	return index;
 }

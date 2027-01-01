@@ -85,15 +85,7 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 	let connection;
 	try {
 		try {
-			let DatabaseSync;
-			let guarded = true;
-			try {
-				DatabaseSync = load_legacy_sqlite(extension);
-			} catch (error) {
-				if (mode !== "ro") throw error;
-				DatabaseSync = require("node:sqlite").DatabaseSync;
-				guarded = false;
-			}
+			const DatabaseSync = load_legacy_sqlite(extension);
 			const filename = fs.realpathSync(db);
 			const directory = dirname(filename);
 			const selected_directory = entry(directory);
@@ -122,9 +114,7 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 			revalidate();
 			if (mounted_file(filename)) throw new Error("the database file is a mount point");
 			const sidecar_flags = O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
-			// Stock SQLite resolves the directory by name. Serialize with uninit
-			// until it has finished accessing the database and its journals.
-			if (mode === "rw" || !guarded) {
+			if (mode === "rw") {
 				lock(anchor + "/codegraph.db.mutation", sidecar_flags, "isFile");
 				revalidate();
 			}
@@ -133,42 +123,23 @@ const with_legacy_database = ({ db, extension, mode, expected }, use, on_unavail
 
 			const uri = pathToFileURL(anchored_db);
 			uri.searchParams.set("mode", mode);
-			let prior;
-			if (guarded) {
-				uri.searchParams.set("vfs", "codegraph-guarded");
-				uri.searchParams.set("codegraph_retirement", "1");
-				uri.searchParams.set("codegraph_inode", identity);
-			} else {
-				// Stock SQLite resolves procfs paths by name. Hold the captured inode
-				// before the open and verify SQLite's own descriptor before any query.
-				lock(anchored_db, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, "isFile");
-				revalidate();
-				prior = new Set(fs.readdirSync("/proc/self/fd").filter((fd) =>
-					fs.statSync("/proc/self/fd/" + fd, { throwIfNoEntry: false })));
-			}
+			uri.searchParams.set("vfs", "codegraph-guarded");
+			uri.searchParams.set("codegraph_retirement", "1");
+			uri.searchParams.set("codegraph_inode", identity);
 			legacy_test_barrier("BEFORE_OPEN");
 			try {
-				connection = new DatabaseSync(uri.href, { readOnly: mode === "ro", allowExtension: guarded });
+				connection = new DatabaseSync(uri.href, { readOnly: mode === "ro", allowExtension: true });
 			} finally {
 				legacy_test_barrier("CONSTRUCTED");
 			}
 			revalidate();
 			legacy_test_barrier("AFTER_OPEN");
 			revalidate();
-			if (guarded) {
-				connection.loadExtension(extension, provenance_entry);
-				connection.enableLoadExtension(false);
-				legacy_test_barrier("BEFORE_PROVENANCE");
-				const result = connection.prepare("SELECT codegraph_legacy_file_has_moved() AS moved").get();
-				if (result?.moved !== 0) throw new Error("the opened database has moved");
-			} else {
-				const descriptor = fs.readdirSync("/proc/self/fd").find((fd) =>
-					!prior.has(fd) && same(selected_database,
-						fs.statSync("/proc/self/fd/" + fd, { bigint: true, throwIfNoEntry: false })));
-				if (descriptor === undefined) throw new Error("SQLite did not open the locked database");
-				shared_lock(Number(descriptor), filename);
-				revalidate();
-			}
+			connection.loadExtension(extension, provenance_entry);
+			connection.enableLoadExtension(false);
+			legacy_test_barrier("BEFORE_PROVENANCE");
+			const result = connection.prepare("SELECT codegraph_legacy_file_has_moved() AS moved").get();
+			if (result?.moved !== 0) throw new Error("the opened database has moved");
 			if (legacy_test_path("AFTER_WAL_OPEN")) {
 				// SQLite opens WAL and SHM on its first database read, not during construction.
 				connection.prepare("PRAGMA schema_version").get();

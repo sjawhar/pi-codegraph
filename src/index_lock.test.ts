@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
 	existsSync,
@@ -7,7 +7,6 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
-	readlinkSync,
 	realpathSync,
 	rmSync,
 	statSync,
@@ -124,20 +123,6 @@ const identity = (path: string) => {
 	return `${st.dev}:${st.ino}`;
 };
 
-const opens = (pid: number, path: string) => {
-	try {
-		return readdirSync(`/proc/${pid}/fd`).some((fd) => {
-			try {
-				return readlinkSync(`/proc/${pid}/fd/${fd}`) === path;
-			} catch {
-				return false;
-			}
-		});
-	} catch {
-		return false;
-	}
-};
-
 // Another process's descriptors and files raise no event here, so poll them.
 const until = async (what: string, ready: () => boolean, ms = 5000) => {
 	const deadline = performance.now() + ms;
@@ -183,40 +168,27 @@ const replace_file = (path: string) =>
 describe.skipIf(process.platform !== "linux")("WAL_FLUSH_SCRIPT", () => {
 	test("given the flush holds the database: should refuse each retirement lock until it exits", async () => {
 		const ws = make_workspace();
-		const ready = join(ws.dir, "snapshot-ready");
-		// A read snapshot keeps TRUNCATE in its one-second busy wait with the database open.
-		const reader = spawn(
-			process.execPath,
-			[
-				"-e",
-				`
-const { DatabaseSync } = require("node:sqlite");
-const c = new DatabaseSync(process.argv[1]);
-c.exec("BEGIN");
-c.prepare("SELECT count(*) FROM t").get();
-require("node:fs").writeFileSync(process.argv[2], "");
-setInterval(() => {}, 60000);
-`,
-				ws.db,
-				ready,
-			],
-			{ stdio: "ignore" },
-		);
-		let flusher: ChildProcess | undefined;
+		const ready = join(ws.dir, "journals-open");
+		const files = [ws.db, `${ws.db}-wal`, `${ws.db}-shm`];
+		const before = files.map(identity);
+		const flusher = spawn(process.execPath, flush_argv(ws), {
+			stdio: "ignore",
+			env: { ...process.env, PI_CODEGRAPH_TEST_AFTER_WAL_OPEN: ready },
+		});
+		const exited = once(flusher, "exit");
 		try {
-			await until("the reader holds a snapshot", () => existsSync(ready));
-			// A frame after the snapshot, which TRUNCATE must wait for.
-			spawnSync(process.execPath, ["-e", KILLED_WRITER, ws.db], {
-				stdio: "ignore",
-			});
-			const files = [ws.db, `${ws.db}-wal`, `${ws.db}-shm`];
-			const before = files.map(identity);
-			flusher = spawn(process.execPath, flush_argv(ws), { stdio: "ignore" });
-			const exited = once(flusher, "exit");
-			const pid = flusher.pid ?? 0;
-			// SQLite opens the log only after the locks and the identity check.
-			await until("the flush opens the WAL", () => opens(pid, `${ws.db}-wal`));
-			flusher.kill("SIGSTOP");
+			await until(
+				"the flush opens the database and journals",
+				() => existsSync(ready),
+				15_000,
+			);
+			const pid = Number(readFileSync(ready, "utf8"));
+			expect(pid).toBe(flusher.pid);
+			const descriptor_dir = `/proc/${pid}/fd`;
+			const held_identities = readdirSync(descriptor_dir).map((fd) =>
+				identity(join(descriptor_dir, fd)),
+			);
+			expect(held_identities).toEqual(expect.arrayContaining(before));
 			const locks = {
 				"index directory": ws.index,
 				sidecar: `${ws.db}.flock`,
@@ -229,8 +201,8 @@ setInterval(() => {}, 60000);
 				]),
 			);
 			const held_files = files.map(identity);
-			flusher.kill("SIGCONT");
-			await exited;
+			writeFileSync(`${ready}.release`, "");
+			expect((await exited)[0]).toBe(0);
 			expect({ held, held_files }).toEqual({
 				held: {
 					"index directory": "refused",
@@ -252,10 +224,10 @@ setInterval(() => {}, 60000);
 				"database inode": "taken",
 			});
 		} finally {
-			flusher?.kill("SIGKILL");
-			reader.kill("SIGKILL");
+			writeFileSync(`${ready}.release`, "");
+			await exited;
 		}
-	}, 15000);
+	}, 45000);
 
 	test.each([
 		{

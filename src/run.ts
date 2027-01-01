@@ -268,7 +268,7 @@ const run_cli: RunCli = (args, working_dir, signal, options = {}) =>
 			if (cli_dir && "refused" in cli_dir)
 				return finish(failed(cli_dir.refused));
 			const directory = target.directory;
-			if (action === "unlock" && !directory) {
+			if (action === "unlock" && !directory && !target.delegate_unlock) {
 				finish(failed("CodeGraph index is not initialized in this project."));
 				return;
 			}

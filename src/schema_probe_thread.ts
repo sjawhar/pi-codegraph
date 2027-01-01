@@ -1,17 +1,20 @@
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
+import { type CliCommand, cli_sqlite_runtime } from "./cli_command";
 import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 
-export const SCHEMA_SELECT =
+const SCHEMA_SELECT =
 	"SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'";
 
 const exec_file = promisify(execFile);
 const SCHEMA_PROBE_SCRIPT = `
 const { join } = require("node:path");
-require("node:sqlite");
 ${LEGACY_INDEX_LOCK_SCRIPT}
 const [extension, database, ...directories] = process.argv.slice(1);
+// A missing or unloadable guarded extension disables the entire probe.
+load_legacy_sqlite(extension);
 const selected = directories.find((directory) => {
 	const db = join(directory, database);
 	// SQLITE_NOTADB is a negative result. A busy or unverifiable index still
@@ -28,31 +31,69 @@ const selected = directories.find((directory) => {
 process.stdout.write(JSON.stringify(selected ?? null));
 `;
 
-export async function probe_schema_on_linux(
-	directories: string[],
+// `undefined` means the guarded probe is unavailable; `null` means it found no schema.
+export async function probe_schema(
+	directories: readonly string[],
 	database_name: string,
+	cwd: string,
+	signal: AbortSignal,
+	command: CliCommand,
+): Promise<string | null | undefined> {
+	signal.throwIfAborted();
+	if (directories.length === 0) return null;
+	if (process.platform !== "linux")
+		return (
+			(await probe_schema_in_thread(directories, database_name, signal)) ?? null
+		);
+	try {
+		const sqlite = await cli_sqlite_runtime(command, cwd, signal);
+		if (!sqlite || !(await stat(sqlite.extension)).isFile()) return undefined;
+		const { stdout } = await exec_file(
+			sqlite.runtime,
+			[
+				"-e",
+				SCHEMA_PROBE_SCRIPT,
+				sqlite.extension,
+				database_name,
+				...directories,
+			],
+			{ cwd, env: command.env, signal, killSignal: "SIGKILL" },
+		);
+		const selected: unknown = JSON.parse(stdout);
+		return selected === null
+			? null
+			: (directories.find((directory) => directory === selected) ??
+					directories[0]);
+	} catch {
+		signal.throwIfAborted();
+		return undefined;
+	}
+}
+
+export async function cli_status_directory(
+	command: CliCommand,
+	root: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
-	sqlite?: { runtime: string; extension: string },
-): Promise<unknown> {
-	const run = (runtime: string, extension: string) =>
-		exec_file(
-			runtime,
-			["-e", SCHEMA_PROBE_SCRIPT, extension, database_name, ...directories],
+) {
+	try {
+		const { stdout } = await exec_file(
+			command.executable,
+			[...command.args, "status", root, "--json"],
 			{ cwd, env, signal, killSignal: "SIGKILL" },
 		);
-	const fallback_runtime = process.versions.bun ? "node" : process.execPath;
-	const { stdout } = sqlite
-		? await run(sqlite.runtime, sqlite.extension).catch(() => {
-				signal.throwIfAborted();
-				return run(fallback_runtime, "");
-			})
-		: await run(fallback_runtime, "");
-	return JSON.parse(stdout);
+		const status = JSON.parse(stdout);
+		return status?.initialized === true && typeof status.indexPath === "string"
+			? status.indexPath
+			: undefined;
+	} catch {
+		signal.throwIfAborted();
+		return undefined;
+	}
 }
 
-export function probe_schema_in_thread(
+function probe_schema_in_thread(
 	directories: readonly string[],
 	database_name: string,
 	signal: AbortSignal,

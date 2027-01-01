@@ -19,20 +19,15 @@ import {
 	relative,
 	resolve,
 } from "node:path";
+import { type CliCommand, cli_command } from "./cli_command";
 import {
-	type CliCommand,
-	cli_command,
-	cli_sqlite_runtime,
-} from "./cli_command";
-import {
-	probe_schema_in_thread,
-	probe_schema_on_linux,
-} from "./schema_probe_thread";
+	retained_by_retirement,
+	retirement_pending,
+} from "./pending_retirement";
+import { cli_status_directory, probe_schema } from "./schema_probe_thread";
 
 export const INDEX_DATABASE = "codegraph.db";
 export const OVERLAY_DATABASE = /^overlay-[a-f0-9]{64}\.db$/;
-// A retirement that has not finished or rolled back leaves this beside the database.
-const RETIREMENT_MARKER = `${INDEX_DATABASE}.retirement`;
 const OVERLAY_FILE = /^overlay-[a-f0-9]{64}\.db(?:-wal|-shm)?$/;
 const DEFAULT_DIR = ".codegraph";
 const POSITIONAL_PATHS = ["init", "index", "sync", "status", "unlock"];
@@ -50,6 +45,7 @@ const QUERY_PATHS = [
 type IndexTarget = {
 	readonly args: readonly string[];
 	readonly directory?: string;
+	readonly delegate_unlock?: boolean;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly alias?: IndexAlias;
 };
@@ -149,39 +145,6 @@ async function default_directory(root: string) {
 	return DEFAULT_DIR;
 }
 
-// The adapter checks schema when choosing between candidates or acting on a
-// lock itself. Its Linux probe takes a .flock lease even in shared-config mode.
-async function initialized_directory(
-	directories: string[],
-	cwd: string,
-	signal: AbortSignal,
-	command?: CliCommand,
-): Promise<string | undefined> {
-	signal.throwIfAborted();
-	if (directories.length === 0) return undefined;
-	if (process.platform !== "linux")
-		return probe_schema_in_thread(directories, INDEX_DATABASE, signal);
-	try {
-		const cli = command ?? (await cli_command([], cwd, process.env, signal));
-		const sqlite = await cli_sqlite_runtime(cli, cwd, signal);
-		const selected = await probe_schema_on_linux(
-			directories,
-			INDEX_DATABASE,
-			cwd,
-			cli.env,
-			signal,
-			sqlite,
-		);
-		return selected === null
-			? undefined
-			: (directories.find((directory) => directory === selected) ??
-					directories[0]);
-	} catch {
-		signal.throwIfAborted();
-		return directories[0];
-	}
-}
-
 async function directory_entries(directory: string) {
 	try {
 		return await readdir(directory);
@@ -228,9 +191,24 @@ export async function index_initialized(
 ) {
 	if (!(await optional_stat(join(directory, INDEX_DATABASE), true))?.isFile())
 		return false;
+	const cli = command ?? (await cli_command([], cwd, process.env, signal));
+	const selected = await probe_schema(
+		[directory],
+		INDEX_DATABASE,
+		cwd,
+		signal,
+		cli,
+	);
+	if (selected !== undefined) return selected !== null;
 	return (
-		(await initialized_directory([directory], cwd, signal, command)) !==
-		undefined
+		directory ===
+		(await cli_status_directory(
+			cli,
+			dirname(directory),
+			cwd,
+			{ ...cli.env, CODEGRAPH_DIR: basename(directory) },
+			signal,
+		))
 	);
 }
 
@@ -261,7 +239,12 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 		if (!entry) continue;
 		const sqlite_file =
 			file.startsWith(INDEX_DATABASE) || OVERLAY_FILE.test(file);
-		if (!entry.isFile() || (sqlite_file && entry.nlink !== 1)) {
+		if (
+			!entry.isFile() ||
+			(sqlite_file &&
+				entry.nlink !== 1 &&
+				!(await retained_by_retirement(directory, file, entry)))
+		) {
 			throw new Error(
 				`CodeGraph worktree index has a non-local file: ${join(directory, file)}.`,
 			);
@@ -294,9 +277,7 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 async function holds_index(directory: string, signal: AbortSignal) {
 	if ((await assert_local_data(directory, signal)).includes(INDEX_DATABASE))
 		return true;
-	return (
-		(await optional_stat(join(directory, RETIREMENT_MARKER))) !== undefined
-	);
+	return retirement_pending(directory);
 }
 
 function relativize_file_args(args: string[], root: string) {
@@ -399,10 +380,36 @@ export async function prepare_index_target(
 			}
 			if (root === worktree) break;
 		}
-		const selected =
-			candidates.length > 1
-				? await initialized_directory(candidates, cwd, signal, command)
-				: candidates[0];
+		let selected: string | null | undefined = candidates[0];
+		if (candidates.length > 1) {
+			const cli = command ?? (await cli_command([], cwd, process.env, signal));
+			selected = await probe_schema(
+				candidates,
+				INDEX_DATABASE,
+				cwd,
+				signal,
+				cli,
+			);
+			if (selected === undefined) {
+				for (const directory of candidates) {
+					const env = { ...cli.env, CODEGRAPH_DIR: basename(directory) };
+					if (
+						(await retirement_pending(directory)) ||
+						directory ===
+							(await cli_status_directory(
+								cli,
+								dirname(directory),
+								cwd,
+								env,
+								signal,
+							))
+					) {
+						selected = directory;
+						break;
+					}
+				}
+			}
+		}
 		if (!selected && action !== "init") {
 			throw new Error(
 				`CodeGraph is not initialized in linked worktree ${worktree}. Run the CodeGraph tool's init action for this worktree.`,
@@ -452,19 +459,28 @@ export async function prepare_index_target(
 		signal.throwIfAborted();
 		const directory = join(root, await default_directory(root));
 		if (exact) return { args, directory };
-		if (
-			process.platform === "linux" &&
-			(await optional_stat(join(directory, RETIREMENT_MARKER)))
-		) {
+		if (await retirement_pending(directory)) {
 			directories.push(directory);
 			continue;
 		}
 		const db = await optional_stat(join(directory, INDEX_DATABASE), true);
 		if (db?.isFile() && db.size >= 100) directories.push(directory);
 	}
-	const directory =
-		directories.length < 2 && action !== "unlock"
-			? directories[0]
-			: await initialized_directory(directories, cwd, signal, command);
-	return { args, directory };
+	if (directories.length < 2 && action !== "unlock")
+		return { args, directory: directories[0] };
+	const cli = command ?? (await cli_command([], cwd, process.env, signal));
+	const guarded = await probe_schema(
+		directories,
+		INDEX_DATABASE,
+		cwd,
+		signal,
+		cli,
+	);
+	if (guarded !== undefined) return { args, directory: guarded ?? undefined };
+	const selected = await cli_status_directory(cli, start, cwd, cli.env, signal);
+	for (const directory of directories) {
+		if (directory === selected || (await retirement_pending(directory)))
+			return { args, directory };
+	}
+	return { args, delegate_unlock: true };
 }

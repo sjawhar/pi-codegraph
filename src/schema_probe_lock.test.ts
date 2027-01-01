@@ -5,6 +5,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readFileSync,
 	rmSync,
 	symlinkSync,
 	unlinkSync,
@@ -121,36 +122,11 @@ describe.skipIf(process.platform !== "linux")(
 			{ database: "symlink target", symlink: true, lock: "index directory" },
 			{ database: "regular file", symlink: false, lock: "database inode" },
 			{ database: "symlink target", symlink: true, lock: "database inode" },
-			{
-				database: "stock index",
-				symlink: false,
-				lock: "index directory",
-				guarded: false,
-			},
-			{
-				database: "stock index",
-				symlink: false,
-				lock: "sidecar",
-				guarded: false,
-			},
-			{
-				database: "stock index",
-				symlink: false,
-				lock: "database inode",
-				guarded: false,
-			},
-			{
-				database: "stock index",
-				symlink: false,
-				lock: "mutation sidecar",
-				guarded: false,
-			},
 		])("given retirement holds only the $lock of a nested database at its $database: should leave its schema unknown until the lock is released", async ({
 			symlink,
 			lock,
-			guarded,
 		}) => {
-			const dir = fake_cli(CLI, guarded);
+			const dir = fake_cli(CLI);
 			const nested = join(dir, "nested");
 			const inner_index = join(nested, ".codegraph");
 			const outer_index = join(dir, ".codegraph");
@@ -166,12 +142,7 @@ describe.skipIf(process.platform !== "linux")(
 			fixture_db(join(outer_index, "codegraph.db"));
 			const args = ["unlock", nested];
 			const signal = new AbortController().signal;
-			const sidecar =
-				lock === "mutation sidecar"
-					? ".mutation"
-					: lock === "sidecar"
-						? ".flock"
-						: undefined;
+			const sidecar = lock === "sidecar" ? ".flock" : undefined;
 			const fd = sidecar
 				? openSync(`${physical_db}${sidecar}`, "a")
 				: openSync(
@@ -213,10 +184,22 @@ describe.skipIf(process.platform !== "linux")(
 		test.each([
 			{ extension: "missing" },
 			{ extension: "unloadable" },
-		])("given a $extension guarded extension and a schemaless child: should clear the initialized parent lock", async ({
+		])("given a $extension guarded extension and a schemaless child: should let stock unlock clear the initialized parent without opening SQLite in the adapter", async ({
 			extension,
 		}) => {
-			const dir = fake_cli(CLI, false);
+			const dir = fake_cli(
+				`
+const { unlinkSync, writeFileSync } = require("node:fs");
+const { dirname, join } = require("node:path");
+const [action, nested] = process.argv.slice(2);
+// Stock status can fail with a partial schema when native unlock still succeeds.
+if (action !== "unlock") process.exit(1);
+writeFileSync("native-unlock", nested);
+unlinkSync(join(dirname(nested), ".codegraph", "codegraph.lock"));
+console.log("Removed stale lock artifacts.");
+`,
+				false,
+			);
 			if (extension === "unloadable") {
 				writeFileSync(
 					join(dir, "bundle", "lib", "dist", "db", "codegraph-fts-scorer.so"),
@@ -231,7 +214,29 @@ describe.skipIf(process.platform !== "linux")(
 			const lock = join(dir, ".codegraph", "codegraph.lock");
 			writeFileSync(lock, "2147483647");
 			utimesSync(lock, 1, 1);
+			const stock_child_lock = join(nested, ".codegraph", "codegraph.lock");
+			writeFileSync(stock_child_lock, "2147483647");
+			utimesSync(stock_child_lock, 1, 1);
+			const preload = join(dir, "record-sqlite.cjs");
+			const opens = join(dir, "sqlite-opens");
+			writeFileSync(opens, "");
+			writeFileSync(
+				preload,
+				`
+const { appendFileSync } = require("node:fs");
+const sqlite = require("node:sqlite");
+sqlite.DatabaseSync = class extends sqlite.DatabaseSync {
+	constructor(file, ...args) {
+		if (file !== ":memory:") appendFileSync(${JSON.stringify(opens)}, String(file) + "\\n");
+		super(file, ...args);
+	}
+};
+require("node:module").syncBuiltinESMExports();
+`,
+			);
+			vi.stubEnv("NODE_OPTIONS", `--require="${preload}"`);
 			const result = await run_codegraph(["unlock", nested], dir);
+			expect(readFileSync(opens, "utf8")).toBe("");
 			expect({
 				exit: result.exit_code,
 				message: result.stdout_head,
@@ -241,6 +246,8 @@ describe.skipIf(process.platform !== "linux")(
 				message: expect.stringMatching(/removed stale lock/i),
 				lock_exists: false,
 			});
+			expect(readFileSync(join(dir, "native-unlock"), "utf8")).toBe(nested);
+			expect(existsSync(stock_child_lock)).toBe(true);
 		});
 
 		test("given a mise shim: should probe with the installed CLI and resolve its path afresh", async () => {
@@ -331,42 +338,34 @@ if (process.argv[2] === "status") {
 			expect(result.stdout_head.trim()).toBe("nested-index");
 		});
 
-		test.each([
-			{ runtime: "missing from PATH" },
-			{ runtime: "without SQLite" },
-		])("given the CLI's Node is $runtime: should still use SQLite to select the initialized parent", async ({
-			runtime,
-		}) => {
-			const dir = fake_cli(CLI, false);
-			if (runtime === "missing from PATH") {
-				const flock = spawnSync("sh", ["-c", "command -v flock"], {
-					encoding: "utf8",
-				});
-				expect(flock.status, flock.stderr).toBe(0);
-				symlinkSync(flock.stdout.trim(), join(dir, "flock"));
-				writeFileSync(join(dir, "codegraph"), "#!/bin/sh\nexit 0\n", {
-					mode: 0o700,
-				});
-				vi.stubEnv("PATH", dir);
-			} else {
-				const node = join(dir, "bundle", "node");
-				unlinkSync(node);
-				writeFileSync(
-					node,
-					`#!/bin/sh\nexec "${process.execPath}" --no-experimental-sqlite "$@"\n`,
-					{ mode: 0o700 },
-				);
-			}
+		test("given a CLI without a SQLite runtime: should select the index reported by its status", async () => {
+			const dir = fake_cli(
+				`
+const [action, root, flag] = process.argv.slice(2);
+if (action !== "status" || flag !== "--json") process.exit(1);
+const { dirname, join } = require("node:path");
+console.log(JSON.stringify({ initialized: true, indexPath: join(dirname(root), ".codegraph") }));
+`,
+				false,
+			);
+			const node = join(dir, "bundle", "node");
+			unlinkSync(node);
+			writeFileSync(
+				node,
+				`#!/bin/sh\nexec "${process.execPath}" --no-experimental-sqlite "$@"\n`,
+				{ mode: 0o700 },
+			);
 			const nested = join(dir, "nested");
-			const parent_index = join(dir, ".codegraph");
-			mkdirSync(join(nested, ".codegraph"), { recursive: true });
-			mkdirSync(parent_index);
-			fixture_db(join(nested, ".codegraph", "codegraph.db"), "other");
-			fixture_db(join(parent_index, "codegraph.db"));
+			const child = join(nested, ".codegraph");
+			const parent = join(dir, ".codegraph");
+			mkdirSync(child, { recursive: true });
+			mkdirSync(parent);
+			fixture_db(join(child, "codegraph.db"));
+			fixture_db(join(parent, "codegraph.db"));
 			const signal = new AbortController().signal;
 			expect(
 				(await prepare_index_target(["unlock", nested], dir, signal)).directory,
-			).toBe(parent_index);
+			).toBe(parent);
 		});
 
 		test("given a nearer pending retirement with no main database: should leave the initialized ancestor lock in place", async () => {

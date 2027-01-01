@@ -70,12 +70,18 @@ export const INIT_CLI = `const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const [action, dir] = process.argv.slice(2);
+const indexPath = path.join(dir, process.env.CODEGRAPH_DIR ?? '.codegraph');
+const initialized = fs.existsSync(path.join(indexPath, 'codegraph.db'));
+if (action === 'status') {
+  console.log(JSON.stringify({ initialized, projectPath: dir, indexPath }));
+  process.exit(0);
+}
 const lock_path = path.join(path.dirname(process.env.BUILD_LOG), 'full-build.lock');
 const lock = spawnSync('flock', ['-n', lock_path, 'true']).status === 0 ? 'free' : 'held';
 let inherited = false;
 try { inherited = fs.readlinkSync('/proc/self/fd/3') === lock_path; } catch {}
 const log = (edge) => fs.appendFileSync(process.env.BUILD_LOG, JSON.stringify({ dir, edge, lock, inherited, pid: process.pid, at: Date.now() }) + '\\n');
-if (fs.existsSync(path.join(dir, '.codegraph', 'codegraph.db'))) {
+if (initialized) {
   log('already');
   console.log('Already initialized in ' + dir);
 } else {
