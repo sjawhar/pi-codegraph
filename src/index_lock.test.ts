@@ -109,7 +109,10 @@ const records = (log: string): Record<string, unknown>[] =>
 				.map((line) => JSON.parse(line) as Record<string, unknown>)
 		: [];
 
-/** One exclusive nonblocking lock as `retire-index` takes it, released at once. */
+/**
+ * One exclusive nonblocking lock as the retirement tool takes it, released
+ * at once.
+ */
 const retirement_lock = (path: string) => {
 	const result = spawnSync(REAL_FLOCK, ["-xn", "-E", "99", path, "true"], {
 		encoding: "utf8",

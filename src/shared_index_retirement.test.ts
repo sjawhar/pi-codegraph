@@ -182,8 +182,9 @@ describe.skipIf(process.platform !== "linux")(
 			});
 		});
 
-		// Legion links the files before it publishes the marker, and a cancelled
-		// removal keeps the link: only CodeGraph knows whether it needs the database.
+		// The retirement tool links the files before it publishes the marker, and a
+		// cancelled removal keeps the link: only CodeGraph knows whether it needs the
+		// database.
 		test("given an unlisted linked worktree whose database has its recovery link and no retirement marker: should return the CLI's own result", async () => {
 			const ws = unlisted_worktree();
 			retirement_links(

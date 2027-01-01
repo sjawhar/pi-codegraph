@@ -228,7 +228,8 @@ function linked_checkout(dir: string, root: string) {
 	git("worktree", "add", "--detach", root);
 }
 
-// A retirement that has not finished or rolled back, as Legion leaves it.
+// A retirement that has not finished or rolled back, as the retirement tool
+// leaves it.
 function retirement_marker(root: string) {
 	const index = join(root, ".codegraph");
 	mkdirSync(index);
