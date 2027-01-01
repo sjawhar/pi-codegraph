@@ -42,7 +42,6 @@ import { run_with_shared_index } from "./shared_index";
 import {
 	type FlushTarget,
 	find_flush_target,
-	skip_wal_flush,
 	start_wal_flush,
 } from "./wal_flush";
 
@@ -406,11 +405,9 @@ const run_cli = (
 				capture("stderr");
 				background.abort();
 				if (flush_target !== undefined) {
-					// The flush runs on the checkout this call began with, or not at all.
-					const changed = context_changed(context, "the write-ahead-log flush");
-					void (changed
-						? skip_wal_flush(flush_target, changed)
-						: start_wal_flush(flush_target, context.env));
+					// The flush runs the call's pinned runtime and extension on the
+					// checkout it began with, or records why it did not.
+					void start_wal_flush(flush_target, context);
 					flush_target = undefined;
 				}
 				if (stop_message) {

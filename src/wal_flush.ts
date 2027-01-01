@@ -3,10 +3,11 @@
  * One stopped `sync` left 456 GB, which later calls spent their deadlines
  * reading before the first query.
  *
- * On Linux, the runner records the open database and its runtime before
- * signaling the process. After it exits, the detached checkpoint checks for
- * visible writers, copies frames with PASSIVE, and limits the TRUNCATE lock
- * wait to one second. Other namespaces can still hold writers.
+ * On Linux, the runner records the open database before signaling the
+ * process. After it exits, the detached checkpoint runs on the runtime and
+ * loads the guarded extension that the call pinned, checks for visible
+ * writers, copies frames with PASSIVE, and limits the TRUNCATE lock wait to
+ * one second. Other namespaces can still hold writers.
  * Each outcome is one JSON line in {@link wal_flush_log_path}.
  */
 
@@ -17,12 +18,12 @@ import {
 	readdir,
 	readFile,
 	readlink,
-	realpath,
 	stat,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { guarded_sqlite_extension } from "./cli_command";
+import { basename, dirname, join } from "node:path";
+import type { CallContext } from "./call_context";
+import { context_changed } from "./call_identity";
 import { LEGACY_INDEX_LOCK_SCRIPT } from "./index_lock";
 import { INDEX_DATABASE, OVERLAY_DATABASE } from "./index_target";
 import { descendants, proc_stat } from "./process_tree";
@@ -40,10 +41,8 @@ export type OpenDatabase = {
 	readonly ino: string;
 };
 
-/** What a stopped write leaves to flush, and the runtime that can open it. */
+/** The CodeGraph databases a stopped write leaves to flush. */
 export type FlushTarget = {
-	readonly runtime: string;
-	readonly extension?: string;
 	readonly databases: readonly OpenDatabase[];
 };
 
@@ -214,44 +213,25 @@ const open_databases = async (pid: number): Promise<OpenDatabase[]> => {
 	return found;
 };
 
-async function flush_extension(pid: number) {
-	try {
-		const argv = (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0");
-		// The bundle and npm launch Node with switches followed by the entry script.
-		const entry = argv.slice(1).find((arg) => !arg.startsWith("-"));
-		if (!entry) return undefined;
-		const path = isAbsolute(entry)
-			? entry
-			: resolve(await readlink(`/proc/${pid}/cwd`), entry);
-		return guarded_sqlite_extension(await realpath(path));
-	} catch {
-		return undefined;
-	}
-}
-
+/** `databases`, when `pid` is still the process that started at `start`. */
 async function flush_target(
 	pid: number,
 	databases: readonly OpenDatabase[],
 	start?: string,
 ): Promise<FlushTarget | undefined> {
 	try {
-		const runtime = await readlink(`/proc/${pid}/exe`);
-		const extension = databases.some(
-			(db) => basename(db.path) === INDEX_DATABASE,
-		)
-			? await flush_extension(pid)
-			: undefined;
 		if (start !== undefined && (await proc_stat(pid))[19] !== start) return;
-		return { runtime, databases, ...(extension && { extension }) };
+		return { databases };
 	} catch {
 		return undefined;
 	}
 }
 
 /**
- * The CodeGraph database `pid` or one of its children has open, and the
- * runtime of the process holding it: the CLI may run under a launcher that
- * does not exec. Undefined when neither has one open, or off Linux.
+ * The CodeGraph databases `pid` or one of its children has open for writing:
+ * the CLI may run under a launcher that does not exec. Undefined when neither
+ * has one open, or off Linux. Only the databases: the flush runs the runtime
+ * and extension the call pinned, not those of the process it stops.
  */
 export const find_flush_target = async (
 	pid: number,
@@ -270,11 +250,17 @@ export const find_flush_target = async (
 
 /**
  * Starts the flush of each database in `target`, detached and at idle IO
- * priority, so it outlives the tool call and the session that made it.
+ * priority, so it outlives the tool call and the session that made it. A
+ * flush spawns only the runtime and loads only the guarded extension that
+ * the call pinned, just after a check that the checkout, its index
+ * directory, the runtime's files and the extension are still the files the
+ * call began with. When the call pinned no runtime, or one of those files
+ * changed, it records why and spawns nothing. `ionice` and `nice` come from
+ * PATH and are not checked.
  */
 export const start_wal_flush = async (
 	target: FlushTarget,
-	env: Readonly<NodeJS.ProcessEnv>,
+	context: Pick<CallContext, "checkout" | "index_directory" | "sqlite" | "env">,
 ): Promise<void> => {
 	const log = wal_flush_log_path();
 	try {
@@ -282,7 +268,25 @@ export const start_wal_flush = async (
 	} catch {
 		// The flush records nothing then; it still runs.
 	}
+	const { sqlite } = context;
+	const skipped: string[] = [];
 	for (const db of target.databases) {
+		// Nothing to await from this check to the spawn.
+		const why = sqlite
+			? context_changed(
+					context,
+					"the write-ahead-log flush",
+					sqlite.runtime,
+					sqlite.extension,
+				)
+			: "CodeGraph did not run the write-ahead-log flush: the call pinned no SQLite runtime for its CLI.";
+		if (why || !sqlite) {
+			const at = new Date().toISOString();
+			skipped.push(
+				`${JSON.stringify({ at, db: db.path, flush: "skipped", why })}\n`,
+			);
+			continue;
+		}
 		const child = spawn(
 			"ionice",
 			[
@@ -290,7 +294,7 @@ export const start_wal_flush = async (
 				"-c3",
 				"nice",
 				"-n19",
-				target.runtime,
+				sqlite.runtime.executable,
 				"-e",
 				WAL_FLUSH_SCRIPT,
 				db.path,
@@ -299,34 +303,17 @@ export const start_wal_flush = async (
 				String(WAL_FLOOR_BYTES),
 				log,
 				String(HOLD_WAIT_MS),
-				target.extension ?? "",
+				sqlite.extension?.path ?? "",
 			],
-			{ detached: true, env: { ...env }, stdio: "ignore" },
+			{ detached: true, env: { ...context.env }, stdio: "ignore" },
 		);
 		// No ionice on this machine: the log stays until the next write closes it.
 		child.on("error", () => {});
 		child.unref();
 	}
-};
-
-/** Records, for each database in `target`, that its flush did not start and why. */
-export const skip_wal_flush = async (
-	target: FlushTarget,
-	why: string,
-): Promise<void> => {
-	const log = wal_flush_log_path();
-	const at = new Date().toISOString();
+	if (skipped.length === 0) return;
 	try {
-		await mkdir(dirname(log), { recursive: true });
-		await appendFile(
-			log,
-			target.databases
-				.map(
-					(db) =>
-						`${JSON.stringify({ at, db: db.path, flush: "skipped", why })}\n`,
-				)
-				.join(""),
-		);
+		await appendFile(log, skipped.join(""));
 	} catch {
 		// The skip goes unrecorded, as a flush whose log cannot be written does.
 	}

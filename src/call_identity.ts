@@ -40,14 +40,16 @@ function changed_file(file: FileIdentity, follow: boolean) {
 }
 
 /**
- * Just before a spawn: a refusal when the checkout, the index directory or
- * `program`'s files are no longer what the call began with. Synchronous, so a
- * caller has nothing to await between it and its spawn.
+ * Just before a spawn: a refusal when the checkout, the index directory,
+ * `program`'s files or the `extension` it loads are no longer what the call
+ * began with. Synchronous, so a caller has nothing to await between it and
+ * its spawn.
  */
 export function context_changed(
 	context: Pick<CallContext, "checkout" | "index_directory">,
 	action: string,
 	program?: PinnedProgram,
+	extension?: FileIdentity,
 ): string | undefined {
 	const refuse = (what: string, path: string) =>
 		`CodeGraph did not run ${action}: ${path} is no longer the ${what} this call began with; another process moved or replaced it while the call ran.`;
@@ -77,5 +79,7 @@ export function context_changed(
 	for (const file of program?.files ?? []) {
 		if (changed_file(file, true)) return refuse("executable", file.path);
 	}
+	if (extension && changed_file(extension, true))
+		return refuse("extension", extension.path);
 	return undefined;
 }

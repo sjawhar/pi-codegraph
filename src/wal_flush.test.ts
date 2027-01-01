@@ -5,7 +5,6 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
-	realpathSync,
 	renameSync,
 	rmSync,
 	statSync,
@@ -344,16 +343,12 @@ describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
 	test.each([
 		"codegraph.db",
 		`overlay-${"a".repeat(64)}.db`,
-	])("given a process with %s open: should name the database, its identity and the process's runtime", async (name) => {
+	])("given a process with %s open: should name only the database and its identity, not the process's runtime or extension", async (name) => {
 		const ws = make_workspace(name);
 		const holder = await start_holder(ws.dir, ws.db, "sync");
 		try {
 			expect(await find_flush_target(holder.pid ?? -1)).toEqual({
-				runtime: realpathSync(process.execPath),
 				databases: [{ path: ws.db, dev: ws.dev, ino: ws.ino }],
-				...(name === "codegraph.db" && {
-					extension: join(ws.dir, "dist", "db", "codegraph-fts-scorer.so"),
-				}),
 			});
 		} finally {
 			holder.kill("SIGKILL");
@@ -384,7 +379,6 @@ describe.skipIf(process.platform !== "linux")("find_flush_target()", () => {
 		});
 		try {
 			expect(await find_flush_target(launcher.pid ?? -1)).toEqual({
-				runtime: realpathSync(process.execPath),
 				databases: [{ path: ws.db, dev: ws.dev, ino: ws.ino }],
 			});
 		} finally {

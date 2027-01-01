@@ -11,7 +11,7 @@ import { lstatSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { PinnedCli, PinnedProgram } from "./call_identity";
+import type { FileIdentity, PinnedCli, PinnedProgram } from "./call_identity";
 import { cli_sqlite_runtime, locate_tool, resolve_cli } from "./cli_command";
 import { default_directory, index_request } from "./index_target";
 
@@ -38,10 +38,14 @@ export type CallContext = {
 	readonly env: Readonly<NodeJS.ProcessEnv>;
 	/** Undefined when no CodeGraph CLI is on PATH. */
 	readonly cli?: PinnedCli;
-	/** The runtime and guarded SQLite extension of `cli`, for the schema probe. */
+	/**
+	 * The runtime of `cli`, and its guarded SQLite extension as a real path
+	 * with its identity when the call began, for the schema probe and the
+	 * write-ahead-log flush. No extension when none existed then.
+	 */
 	readonly sqlite?: {
 		readonly runtime: PinnedProgram;
-		readonly extension: string;
+		readonly extension?: FileIdentity;
 	};
 	/** `codegraph-bases`, for a shared call; undefined when it is not on PATH. */
 	readonly bases?: PinnedProgram;

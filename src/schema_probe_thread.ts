@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { statSync } from "node:fs";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import type { CallContext } from "./call_context";
@@ -42,24 +41,25 @@ export async function probe_schema(
 	signal.throwIfAborted();
 	if (directories.length === 0) return null;
 	const { sqlite } = context;
-	const changed = context_changed(context, "the schema probe", sqlite?.runtime);
+	const changed = context_changed(
+		context,
+		"the schema probe",
+		sqlite?.runtime,
+		sqlite?.extension,
+	);
 	if (changed) throw new Error(changed);
 	if (process.platform !== "linux")
 		return (
 			(await probe_schema_in_thread(directories, database_name, signal)) ?? null
 		);
+	if (!sqlite?.extension) return undefined;
 	try {
-		if (
-			!sqlite ||
-			!statSync(sqlite.extension, { throwIfNoEntry: false })?.isFile()
-		)
-			return undefined;
 		const { stdout } = await exec_file(
 			sqlite.runtime.executable,
 			[
 				"-e",
 				SCHEMA_PROBE_SCRIPT,
-				sqlite.extension,
+				sqlite.extension.path,
 				database_name,
 				...directories,
 			],

@@ -207,39 +207,54 @@ async function pin(
 	return { executable: real, argv0: found, args, files };
 }
 
-/** The runtime and guarded SQLite extension of `cli`, if it has them. */
+/** `path`'s real file and its identity; undefined when it is not a file. */
+async function pin_file(path: string): Promise<FileIdentity | undefined> {
+	try {
+		const real = await realpath(path);
+		const found = await stat(real, { bigint: true });
+		if (found.isFile()) return { path: real, dev: found.dev, ino: found.ino };
+	} catch {
+		// No such file: nothing to pin.
+	}
+	return undefined;
+}
+
+/**
+ * The runtime and guarded SQLite extension of `cli`, if it has them. The
+ * extension is pinned as its real file, and absent when no file is there.
+ */
 export async function cli_sqlite_runtime(
 	cli: PinnedCli,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal,
-): Promise<{ runtime: PinnedProgram; extension: string } | undefined> {
+): Promise<{ runtime: PinnedProgram; extension?: FileIdentity } | undefined> {
 	const entry = cli.resolved_path;
 	const extension = guarded_sqlite_extension(entry);
+	const pinned = async (runtime: PinnedProgram, path: string) => ({
+		runtime,
+		extension: await pin_file(path),
+	});
 	try {
 		if (extension) {
 			// The official npm entry is already resolved to Node by resolve_cli.
-			if (cli.args.find((arg) => !arg.startsWith("-")) === entry) {
-				return {
-					runtime: await pin(cli.argv0, cli.executable),
-					extension,
-				};
-			}
+			if (cli.args.find((arg) => !arg.startsWith("-")) === entry)
+				return pinned(await pin(cli.argv0, cli.executable), extension);
 			if (!(await has_node_shebang(entry))) return undefined;
 			const node = await locate("node", cwd, env, signal);
-			if (node) return { runtime: await pin(node.found, node.real), extension };
+			if (node) return pinned(await pin(node.found, node.real), extension);
 		}
 		if (basename(entry) === "codegraph" && basename(dirname(entry)) === "bin") {
 			const bundle = dirname(dirname(entry));
 			const node = join(bundle, "node");
-			return {
-				runtime: await pin(node, await realpath(node)),
-				extension: join(bundle, "lib", "dist", "db", "codegraph-fts-scorer.so"),
-			};
+			return pinned(
+				await pin(node, await realpath(node)),
+				join(bundle, "lib", "dist", "db", "codegraph-fts-scorer.so"),
+			);
 		}
 	} catch {
 		signal.throwIfAborted();
-		// No runtime to pin: the probe uses its fallback.
+		// No runtime to pin: the probe uses its fallback, and no flush starts.
 	}
 	return undefined;
 }

@@ -1,4 +1,5 @@
 import {
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -15,7 +16,10 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
-import { install_test_cli } from "../test/guarded_cli_fixture";
+import {
+	guarded_extension,
+	install_test_cli,
+} from "../test/guarded_cli_fixture";
 import {
 	GENERATION,
 	linked_checkout,
@@ -307,11 +311,13 @@ ${status}
 
 		// Watches the identities rechecked before the index worker's spawn.
 		// Mutation: skip the recheck before the schema probe; the probe then
-		// opens the replacement's database, or runs the replaced runtime.
+		// opens the replacement's database, runs the replaced runtime, or loads
+		// the replaced extension.
 		describe("the index worker", () => {
 			test.each([
 				{ replaced: "checkout" },
 				{ replaced: "executable" },
+				{ replaced: "extension" },
 			])("given the $replaced replaced after the call began: should refuse the schema probe and run nothing", async ({
 				replaced,
 			}) => {
@@ -329,6 +335,16 @@ ${status}
 					);
 				unlinkSync(runtime);
 				write_runtime(runtime, "first");
+				// The guarded extension the probe loads, as the bundle's own file.
+				const extension = join(
+					dir,
+					"bundle",
+					"lib",
+					"dist",
+					"db",
+					"codegraph-fts-scorer.so",
+				);
+				copyFileSync(guarded_extension(), extension);
 				vi.stubEnv(
 					"PATH",
 					`${dirname(launcher)}${delimiter}${process.env.PATH}`,
@@ -350,14 +366,21 @@ ${status}
 				if (replaced === "checkout") {
 					renameSync(root, `${root}.original`);
 					indexed(root);
-				} else {
+				} else if (replaced === "executable") {
 					write_runtime(`${runtime}.next`, "second");
 					renameSync(`${runtime}.next`, runtime);
+				} else {
+					writeFileSync(`${extension}.next`, "not an extension");
+					renameSync(`${extension}.next`, extension);
 				}
+				const file =
+					replaced === "checkout"
+						? root
+						: realpathSync(replaced === "executable" ? runtime : extension);
 				await expect(
 					index_initialized(join(root, ".codegraph"), context, signal),
 				).rejects.toThrow(
-					`${replaced === "checkout" ? root : realpathSync(runtime)} is no longer the ${replaced} this call began with`,
+					`${file} is no longer the ${replaced} this call began with`,
 				);
 				expect(existsSync(ran)).toBe(false);
 			});
