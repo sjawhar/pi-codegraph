@@ -324,6 +324,17 @@ describe("route_action: hosted refusals and errors", () => {
 		expect(service.seen).toHaveLength(0);
 	});
 
+	test.each([
+		"mailto:ops@example.invalid",
+		"file:///srv/codegraph",
+		"ftp://127.0.0.1/",
+	])("given CODEGRAPH_QUERY_URL %j, which is not http or https: should say so", async (url) => {
+		vi.stubEnv("CODEGRAPH_QUERY_URL", url);
+		expect(text_from(await route_action(CALL))).toBe(
+			"CODEGRAPH_QUERY_URL is not an http or https URL.",
+		);
+	});
+
 	test("given no GitHub credential: should say so and send nothing", async () => {
 		token_reader.mockResolvedValueOnce(undefined);
 		expect(text_from(await route_action(CALL))).toBe(

@@ -125,6 +125,9 @@ const query_endpoint = (): URL | string => {
 	} catch {
 		return "CODEGRAPH_QUERY_URL is not a URL.";
 	}
+	if (base.protocol !== "http:" && base.protocol !== "https:") {
+		return "CODEGRAPH_QUERY_URL is not an http or https URL.";
+	}
 	if (base.username || base.password) {
 		return "CODEGRAPH_QUERY_URL must not hold a user name or password.";
 	}
