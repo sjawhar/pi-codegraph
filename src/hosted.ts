@@ -405,9 +405,11 @@ const answer_problem = (
 	if (answered_repo.toLowerCase() !== repo.toLowerCase()) {
 		return `The hosted CodeGraph service answered for ${answered_repo}, not ${repo}.`;
 	}
-	const answered_ref = text_of(body.ref);
-	if (answered_ref !== ref) {
-		return `The hosted CodeGraph service answered for ${ref_name(answered_ref)}, not ${ref_name(ref)}.`;
+	if (typeof body.ref !== "string") {
+		return "The hosted CodeGraph service gave an answer that names no ref.";
+	}
+	if (body.ref !== ref) {
+		return `The hosted CodeGraph service answered for ${ref_name(body.ref)}, not ${ref_name(ref)}.`;
 	}
 	if (!COMMIT_RE.test(text_of(body.commit))) {
 		return "The hosted CodeGraph service gave an answer that names no commit.";
