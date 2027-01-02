@@ -20,7 +20,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** CodeGraph's database file name (its `DATABASE_FILENAME`). */
 const DATABASE_FILENAME = "codegraph.db";
@@ -46,26 +46,28 @@ export type OpenDatabase = {
 
 /**
  * What a stopped write leaves to flush, the runtime that can open it, and
- * the preload that loads cgcow into that runtime, when the process had one.
+ * the `cgcow.so` that the process had mapped, when it had cgcow loaded.
  */
 export type FlushTarget = {
 	readonly runtime: string;
-	readonly preload?: string;
+	readonly cgcow?: string;
 	readonly databases: readonly OpenDatabase[];
 };
 
 /**
- * The flush, run as `<runtime> [--require <preload>] -e WAL_FLUSH_SCRIPT <db>
- * <dev> <ino> <floor-bytes> <log> <hold-wait-ms>` on CodeGraph's own runtime,
- * which has `node:sqlite`. CommonJS, so `-e` runs it on any Node that
- * CodeGraph supports. A cgcow file (the pointer or the container) is opened
- * only when `cgcow.so` is mapped in the flush process: a SQLite without cgcow
- * that checkpoints a container's log writes pages over its header.
+ * The flush, run as `<runtime> -e WAL_FLUSH_SCRIPT <db> <dev> <ino>
+ * <floor-bytes> <log> <hold-wait-ms> [<cgcow.so>]` on CodeGraph's own
+ * runtime, which has `node:sqlite`. CommonJS, so `-e` runs it on any Node
+ * that CodeGraph supports. A cgcow file (the container by its name, or a file
+ * with the pointer or container magic) is opened only after the script loads
+ * `<cgcow.so>` into its SQLite: a SQLite without cgcow that checkpoints a
+ * container's log writes pages over the container's header.
  */
 export const WAL_FLUSH_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
-const [db, dev, ino, floor, log, hold_wait] = process.argv.slice(1);
+const [db, dev, ino, floor, log, hold_wait, cgcow] = process.argv.slice(1);
+const CONTAINER_NAME = new RegExp(${JSON.stringify(CONTAINER_NAME.source)});
 const WRITE_ACTIONS = ["init", "index", "sync"];
 const record = (fields) => {
 	try {
@@ -109,6 +111,7 @@ const write_run_holds = () =>
 		return cli >= 0 && WRITE_ACTIONS.includes(argv[cli + 1]) && holds_database(pid);
 	});
 const cow_file = () => {
+	if (CONTAINER_NAME.test(path.basename(db))) return true;
 	const head = Buffer.alloc(16);
 	const fd = fs.openSync(db, "r");
 	try {
@@ -118,11 +121,13 @@ const cow_file = () => {
 	}
 	return ["CGCOW-CONTAINER1", "CGCOW-POINTER-1\\n"].includes(head.toString("latin1"));
 };
-const cgcow_loaded = () => {
+// cgcow registers itself as this process's default SQLite VFS, for every later connection.
+const load_cgcow = () => {
+	const loader = new (require("node:sqlite").DatabaseSync)(":memory:", { allowExtension: true });
 	try {
-		return fs.readFileSync("/proc/self/maps", "utf8").split("\\n").some((line) => line.endsWith("/cgcow.so"));
-	} catch {
-		return false;
+		loader.loadExtension(cgcow);
+	} finally {
+		loader.close();
 	}
 };
 const main = async () => {
@@ -135,8 +140,13 @@ const main = async () => {
 	if (String(st.dev) !== dev || String(st.ino) !== ino) {
 		return record({ flush: "skipped", why: "another file is at the database path now" });
 	}
-	if (cow_file() && !cgcow_loaded()) {
-		return record({ flush: "skipped", why: "cgcow not loaded" });
+	if (cow_file()) {
+		if (!cgcow) return record({ flush: "skipped", why: "cgcow not loaded" });
+		try {
+			load_cgcow();
+		} catch (err) {
+			return record({ flush: "skipped", why: "cgcow did not load", error: String((err && err.message) || err) });
+		}
 	}
 	const wait_until = Date.now() + Number(hold_wait);
 	while (write_run_holds()) {
@@ -209,6 +219,15 @@ const open_databases = async (pid: number): Promise<OpenDatabase[]> => {
 			if (name !== DATABASE_FILENAME && !CONTAINER_NAME.test(name)) {
 				continue;
 			}
+			// cgcow opens the base read-only. When the index cannot link to it,
+			// the base is the store's own file, which can also be named
+			// codegraph.db. A read-only descriptor leaves no log to flush.
+			const flags = /^flags:\s+([0-7]+)$/m.exec(
+				await readFile(`/proc/${pid}/fdinfo/${fd}`, "utf8"),
+			)?.[1];
+			if (flags !== undefined && (Number.parseInt(flags, 8) & 3) === 0) {
+				continue;
+			}
 			const st = await stat(join(fd_dir, fd), { bigint: true });
 			const dev = String(st.dev);
 			const ino = String(st.ino);
@@ -235,27 +254,20 @@ const child_pids = async (pid: number): Promise<number[]> => {
 };
 
 /**
- * The cgcow preload in `pid`'s NODE_OPTIONS: the absolute path of a module
- * named `preload.cjs` that it requires. CodeGraph's launcher adds
- * `--require=<libexec>/cgcow/preload.cjs` when cgcow is installed.
+ * The `cgcow.so` that `pid` has mapped, which means its SQLite has cgcow
+ * loaded, however it was loaded. A library deleted since reads
+ * "<path> (deleted)" and does not count.
  */
-const cgcow_preload = async (pid: number): Promise<string | undefined> => {
-	let environ: string;
+const mapped_cgcow = async (pid: number): Promise<string | undefined> => {
+	let maps: string;
 	try {
-		environ = await readFile(`/proc/${pid}/environ`, "utf8");
+		maps = await readFile(`/proc/${pid}/maps`, "utf8");
 	} catch {
 		return undefined;
 	}
-	const options =
-		environ
-			.split("\0")
-			.find((entry) => entry.startsWith("NODE_OPTIONS="))
-			?.slice("NODE_OPTIONS=".length) ?? "";
-	for (const [, path] of options.matchAll(
-		/(?:^|\s)(?:--require|-r)(?:=|\s+)(\S+)/g,
-	)) {
-		if (path && isAbsolute(path) && basename(path) === "preload.cjs")
-			return path;
+	for (const line of maps.split("\n")) {
+		const path = /^(?:\S+\s+){5}(\/.*)$/.exec(line)?.[1];
+		if (path?.endsWith("/cgcow.so")) return path;
 	}
 	return undefined;
 };
@@ -263,8 +275,8 @@ const cgcow_preload = async (pid: number): Promise<string | undefined> => {
 /**
  * The CodeGraph database `pid` or one of its children has open, the runtime
  * of the process holding it (the CLI may run under a launcher that does not
- * exec), and that process's cgcow preload. Undefined when neither has one
- * open, or off Linux.
+ * exec), and the `cgcow.so` that process has mapped. Undefined when neither
+ * has a database open, or off Linux. Read it while the process runs.
  */
 export const find_flush_target = async (
 	pid: number,
@@ -277,8 +289,8 @@ export const find_flush_target = async (
 		}
 		try {
 			const runtime = await readlink(`/proc/${candidate}/exe`);
-			const preload = await cgcow_preload(candidate);
-			return preload ? { runtime, preload, databases } : { runtime, databases };
+			const cgcow = await mapped_cgcow(candidate);
+			return cgcow ? { runtime, cgcow, databases } : { runtime, databases };
 		} catch {
 			return undefined;
 		}
@@ -306,7 +318,6 @@ export const start_wal_flush = async (target: FlushTarget): Promise<void> => {
 				"nice",
 				"-n19",
 				target.runtime,
-				...(target.preload ? ["--require", target.preload] : []),
 				"-e",
 				WAL_FLUSH_SCRIPT,
 				db.path,
@@ -315,6 +326,7 @@ export const start_wal_flush = async (target: FlushTarget): Promise<void> => {
 				String(WAL_FLOOR_BYTES),
 				log,
 				String(HOLD_WAIT_MS),
+				...(target.cgcow ? [target.cgcow] : []),
 			],
 			{ detached: true, stdio: "ignore" },
 		);
