@@ -1,6 +1,7 @@
 /**
  * Hosted route: reply fields the tool checks before it shows them. An answer
- * must name its ref even for the default branch.
+ * must name its ref even for the default branch, and a token echoed as a JSON
+ * number is replaced as a token in a string is.
  */
 
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -16,7 +17,11 @@ import {
 } from "vitest";
 import { HOSTED } from "./hosted";
 import { route_action } from "./router";
-import { type FakeService, start_fake_service } from "./test_hosted_server";
+import {
+	type FakeReply,
+	type FakeService,
+	start_fake_service,
+} from "./test_hosted_server";
 
 vi.mock("./run", () => ({ run_codegraph: vi.fn() }));
 
@@ -65,5 +70,33 @@ describe("route_action: hosted reply checks", () => {
 		expect(text_from(await route_action(CALL))).toBe(
 			"The hosted CodeGraph service gave an answer that names no ref.",
 		);
+	});
+
+	test.each([
+		[
+			"4242424242",
+			{
+				status: 202,
+				body: {
+					state: "preparing",
+					repo: "github.com/o/n",
+					etaSeconds: 4242424242,
+				},
+			},
+		],
+		[
+			"12345678901234567890",
+			{
+				status: 503,
+				raw: '{"state":"busy","retryAfterSeconds":12345678901234567890}',
+			},
+		],
+	] as Array<
+		[string, FakeReply]
+	>)("given a token of digits %s that the reply echoes as a number: should keep it out of the result", async (token, reply) => {
+		token_reader.mockResolvedValueOnce(token);
+		service.reply = reply;
+		const result = JSON.stringify(await route_action(CALL));
+		expect(result).not.toContain(token.slice(0, 10));
 	});
 });

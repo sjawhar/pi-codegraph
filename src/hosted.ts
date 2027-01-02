@@ -168,22 +168,30 @@ const read_capped = async (
 };
 
 /**
- * A decoded JSON value with the token replaced in every string and key, so a
- * token the reply wrote with JSON escapes (`\u0067hs_…`) goes too.
+ * Parses a reply with the token replaced in every decoded string and key, and
+ * in every number whose JSON text holds it, so a token the reply wrote with
+ * JSON escapes (`\u0067hs_…`) or as a number goes too. The JSON text of a
+ * number (the reviver's `context.source`) is read because a long run of
+ * digits loses precision when decoded.
  */
-const redact = (value: unknown, token: string): unknown => {
-	if (typeof value === "string") return value.replaceAll(token, REDACTED);
-	if (Array.isArray(value)) return value.map((item) => redact(item, token));
-	if (value && typeof value === "object") {
-		return Object.fromEntries(
-			Object.entries(value).map(([key, item]) => [
-				key.replaceAll(token, REDACTED),
-				redact(item, token),
-			]),
-		);
-	}
-	return value;
-};
+const parse_redacted = (raw: string, token: string): unknown =>
+	JSON.parse(raw, (_key, value: unknown, context?: { source?: string }) => {
+		if (typeof value === "string") return value.replaceAll(token, REDACTED);
+		if (typeof value === "number") {
+			return (context?.source ?? String(value)).includes(token)
+				? REDACTED
+				: value;
+		}
+		if (value && typeof value === "object" && !Array.isArray(value)) {
+			return Object.fromEntries(
+				Object.entries(value).map(([key, item]) => [
+					key.replaceAll(token, REDACTED),
+					item,
+				]),
+			);
+		}
+		return value;
+	});
 
 /** Posts one query to the service and reads its JSON reply. */
 const post_query = async (
@@ -233,7 +241,7 @@ const post_query = async (
 		};
 	}
 	try {
-		const parsed = redact(JSON.parse(raw), token);
+		const parsed = parse_redacted(raw, token);
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 			return {
 				ok: true,
