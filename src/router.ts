@@ -11,10 +11,10 @@ import { stat } from "node:fs/promises";
 import os from "node:os";
 import { resolve } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
+import { run_with_base } from "./base_index";
 import { DESCRIPTORS } from "./descriptors";
 import { render_help } from "./help";
 import { format_output } from "./output";
-import { run_codegraph } from "./run";
 import { render_unsupported, UNSUPPORTED } from "./unsupported";
 
 /** Checks whether a required action parameter is present and non-empty. */
@@ -184,7 +184,7 @@ const execute_wired = async (
 			? { ...params, project_path: resolve(project_path) }
 			: params,
 	);
-	const runner_result = await run_codegraph(
+	const runner_result = await run_with_base(
 		args,
 		undefined,
 		signal,

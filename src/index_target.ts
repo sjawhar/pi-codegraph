@@ -264,14 +264,11 @@ function relativize_file_args(args: string[], root: string) {
 	}
 }
 
-export async function prepare_index_target(
-	args: readonly string[],
-	cwd: string,
-	signal: AbortSignal,
-): Promise<IndexTarget> {
+/** The action's path argument, if any, and the directory the CLI starts from. */
+function target_start(args: readonly string[], cwd: string) {
 	const action = args[0] ?? "";
 	const positional = POSITIONAL_PATHS.includes(action);
-	if (!positional && !QUERY_PATHS.includes(action)) return { args };
+	if (!positional && !QUERY_PATHS.includes(action)) return undefined;
 	const flag = positional ? -1 : args.lastIndexOf("--path");
 	const path_slot = positional ? 1 : flag === -1 ? -1 : flag + 1;
 	const candidate = args[path_slot];
@@ -280,30 +277,97 @@ export async function prepare_index_target(
 			? candidate
 			: undefined;
 	const start = resolve(cwd, explicit ?? ".");
+	return { action, positional, path_slot, explicit, start };
+}
+
+/** A linked worktree's reserved index, and its local indexes from `start` up to its root. */
+async function worktree_indexes(
+	worktree: string,
+	start: string,
+	signal: AbortSignal,
+) {
+	const fingerprint = createHash("sha256")
+		.update(worktree)
+		.digest("hex")
+		.slice(0, 24);
+	const reserved = join(worktree, `.codegraph-worktree-${fingerprint}`);
+	const candidates: string[] = [];
+	for (const root of ancestors(start)) {
+		signal.throwIfAborted();
+		if (root === worktree && (await assert_local_data(reserved, signal)))
+			candidates.push(reserved);
+		const configured = await default_directory(root);
+		for (const name of configured === DEFAULT_DIR
+			? [configured]
+			: [configured, DEFAULT_DIR]) {
+			const legacy = join(root, name);
+			if (legacy !== reserved && (await assert_local_data(legacy, signal)))
+				candidates.push(legacy);
+		}
+		if (root === worktree) break;
+	}
+	return { reserved, candidates };
+}
+
+/** A checkout with no index, and the environment its CLI calls take. */
+export type MissingIndex = {
+	readonly root: string;
+	readonly env: NodeJS.ProcessEnv;
+};
+
+/**
+ * The checkout `args` act on when it has no index they could use. Undefined
+ * when it has one, when `args` name no checkout, and for `init` and `unlock`.
+ * A linked worktree's environment names its reserved index directory.
+ */
+export async function missing_index(
+	args: readonly string[],
+	cwd: string,
+	signal: AbortSignal,
+): Promise<MissingIndex | undefined> {
+	const target = target_start(args, cwd);
+	if (!target || target.action === "init" || target.action === "unlock")
+		return undefined;
+	const physical_start = await realpath(target.start).catch(() => target.start);
+	const worktree = await linked_root(physical_start, signal);
+	if (worktree) {
+		const { reserved, candidates } = await worktree_indexes(
+			worktree,
+			physical_start,
+			signal,
+		);
+		if (candidates.length > 0) return undefined;
+		return {
+			root: worktree,
+			env: { ...process.env, CODEGRAPH_DIR: basename(reserved) },
+		};
+	}
+	for (const root of ancestors(target.start)) {
+		signal.throwIfAborted();
+		const directory = join(root, await default_directory(root));
+		if (await optional_stat(join(directory, DATABASE), true)) return undefined;
+		if (await optional_stat(join(root, ".git"), true))
+			return { root, env: process.env };
+	}
+	return undefined;
+}
+
+export async function prepare_index_target(
+	args: readonly string[],
+	cwd: string,
+	signal: AbortSignal,
+): Promise<IndexTarget> {
+	const target = target_start(args, cwd);
+	if (!target) return { args };
+	const { action, positional, path_slot, explicit, start } = target;
 	const physical_start = await realpath(start).catch(() => start);
 	const worktree = await linked_root(physical_start, signal);
 	if (worktree) {
-		const fingerprint = createHash("sha256")
-			.update(worktree)
-			.digest("hex")
-			.slice(0, 24);
-		const reserved_name = `.codegraph-worktree-${fingerprint}`;
-		const reserved = join(worktree, reserved_name);
-		const candidates: string[] = [];
-		for (const root of ancestors(physical_start)) {
-			signal.throwIfAborted();
-			if (root === worktree && (await assert_local_data(reserved, signal)))
-				candidates.push(reserved);
-			const configured = await default_directory(root);
-			for (const name of configured === DEFAULT_DIR
-				? [configured]
-				: [configured, DEFAULT_DIR]) {
-				const legacy = join(root, name);
-				if (legacy !== reserved && (await assert_local_data(legacy, signal)))
-					candidates.push(legacy);
-			}
-			if (root === worktree) break;
-		}
+		const { reserved, candidates } = await worktree_indexes(
+			worktree,
+			physical_start,
+			signal,
+		);
 		const selected =
 			candidates.length > 1
 				? await initialized_directory(candidates, signal)

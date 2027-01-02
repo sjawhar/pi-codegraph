@@ -14,7 +14,8 @@ const NPM_SHIM = /[/\\]@colbymchenry[/\\]codegraph[/\\]npm-shim\.js$/;
 const SHEBANG = "#!/usr/bin/env node";
 const flags_by_runtime = new Map<string, { mtime: number; flags: string[] }>();
 
-async function executable(
+/** The first executable file named `name` on `env`'s PATH, as /usr/bin/env finds it. */
+export async function executable(
 	name: string,
 	cwd: string,
 	env: NodeJS.ProcessEnv,
