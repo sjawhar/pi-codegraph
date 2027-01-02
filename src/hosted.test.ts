@@ -335,12 +335,21 @@ describe("route_action: hosted refusals and errors", () => {
 		);
 	});
 
-	test("given no GitHub credential: should say so and send nothing", async () => {
+	test("given no GitHub credential: should post with no Authorization header and give the service's 401", async () => {
 		token_reader.mockResolvedValueOnce(undefined);
+		const reply = { state: "refused", reason: "no credential" };
+		service.reply = { status: 401, body: reply };
 		expect(text_from(await route_action(CALL))).toBe(
-			`CodeGraph did not query ${REPO}: \`git credential fill\` gave no GitHub credential for it.`,
+			`The hosted CodeGraph service refused to answer about ${REPO}: no credential.`,
 		);
-		expect(service.seen).toHaveLength(0);
+		expect(service.seen).toHaveLength(1);
+		expect(service.seen[0]?.headers).not.toHaveProperty("authorization");
+		token_reader.mockResolvedValueOnce(undefined);
+		expect(await request_hosted(CALL)).toEqual({
+			ok: true,
+			http_status: 401,
+			body: reply,
+		});
 	});
 
 	test("given a service that is not listening: should say it could not reach it", async () => {

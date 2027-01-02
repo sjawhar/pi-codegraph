@@ -193,10 +193,14 @@ const parse_redacted = (raw: string, token: string): unknown =>
 		return value;
 	});
 
-/** Posts one query to the service and reads its JSON reply. */
+/**
+ * Posts one query to the service and reads its JSON reply. With no token the
+ * request has no `Authorization` header, and the service, the one authority on
+ * who may read a repository, gives its own refusal.
+ */
 const post_query = async (
 	target: Target,
-	token: string,
+	token: string | undefined,
 	signal?: AbortSignal,
 ): Promise<HostedReply> => {
 	const endpoint = query_endpoint();
@@ -208,13 +212,14 @@ const post_query = async (
 	body.argv = target.argv;
 	let response: Response;
 	let raw: string | undefined;
+	const headers: Record<string, string> = {
+		"content-type": "application/json",
+	};
+	if (token) headers.authorization = `Bearer ${token}`;
 	try {
 		response = await fetch(endpoint, {
 			method: "POST",
-			headers: {
-				authorization: `Bearer ${token}`,
-				"content-type": "application/json",
-			},
+			headers,
 			body: JSON.stringify(body),
 			// A redirect could carry the token to another host.
 			redirect: "manual",
@@ -229,9 +234,10 @@ const post_query = async (
 				text: `The hosted CodeGraph service did not answer within ${HOSTED.timeout_ms / 1000} seconds.`,
 			};
 		}
+		const cause = cause_of(error);
 		return {
 			ok: false,
-			text: `Could not reach the hosted CodeGraph service at ${endpoint.origin}: ${cause_of(error).replaceAll(token, REDACTED)}.`,
+			text: `Could not reach the hosted CodeGraph service at ${endpoint.origin}: ${token ? cause.replaceAll(token, REDACTED) : cause}.`,
 		};
 	}
 	if (raw === undefined) {
@@ -241,7 +247,7 @@ const post_query = async (
 		};
 	}
 	try {
-		const parsed = parse_redacted(raw, token);
+		const parsed = token ? parse_redacted(raw, token) : JSON.parse(raw);
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 			return {
 				ok: true,
@@ -258,19 +264,13 @@ const post_query = async (
 	};
 };
 
-/** Gets the caller's token for the repository and posts the query. */
+/** Gets the caller's token for the repository, if any, and posts the query. */
 const send = async (
 	target: Target,
 	signal?: AbortSignal,
 ): Promise<HostedReply> => {
 	const token = await HOSTED.read_token(target.repo, target.dir, signal);
 	if (signal?.aborted) return { ok: false, text: CANCELLED };
-	if (!token) {
-		return {
-			ok: false,
-			text: `CodeGraph did not query ${target.repo}: \`git credential fill\` gave no GitHub credential for it.`,
-		};
-	}
 	return post_query(target, token, signal);
 };
 
