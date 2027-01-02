@@ -148,12 +148,29 @@ function initialized_directory(
 		const worker = new Worker(
 			`
 			const { parentPort, workerData } = require("node:worker_threads");
+			const { closeSync, openSync, readSync } = require("node:fs");
 			const { DatabaseSync } = require("node:sqlite");
 			const { join } = require("node:path");
+			// A cgcow pointer names the container that holds the index. A SQLite
+			// without the cgcow layer reads it as "file is not a database" (26).
+			const cow_pointer = (path) => {
+				let fd;
+				try {
+					fd = openSync(path, "r");
+					const head = Buffer.alloc(16);
+					return readSync(fd, head, 0, 16, 0) === 16 && head.toString("latin1") === "CGCOW-POINTER-1\\n";
+				} catch {
+					return false;
+				} finally {
+					if (fd !== undefined) closeSync(fd);
+				}
+			};
 			const selected = workerData.find((directory) => {
+				const path = join(directory, "codegraph.db");
+				if (cow_pointer(path)) return true;
 				let db;
 				try {
-					db = new DatabaseSync(join(directory, "codegraph.db"), { readOnly: true });
+					db = new DatabaseSync(path, { readOnly: true });
 					return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get());
 				} catch (error) {
 					// A busy or inaccessible SQLite database is an unknown, not a reason to fall back.
@@ -186,7 +203,7 @@ function initialized_directory(
 	});
 }
 
-/** True when `directory` holds a database with CodeGraph's schema, or one it cannot read. */
+/** True when `directory` holds a database with CodeGraph's schema, a cgcow pointer, or a database it cannot read. */
 export async function index_initialized(
 	directory: string,
 	signal: AbortSignal,
