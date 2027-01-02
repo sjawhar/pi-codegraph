@@ -11,7 +11,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { unlink, writeFile } from "node:fs/promises";
+import { type FileHandle, open, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -308,7 +308,8 @@ const sentence = (text: string): AgentToolResult<Record<string, unknown>> => ({
 /**
  * Keeps a truncated answer's whole output, stdout then stderr as a local
  * run's file holds both, in a new private temporary file. Returns its path,
- * or "" when it cannot be written.
+ * or "" when it cannot be written. It removes only a file it created: a file
+ * that already has the name stays as it was.
  */
 const save_output = async (
 	action: string,
@@ -319,15 +320,20 @@ const save_output = async (
 		`codegraph-hosted-${action}-${Date.now()}-${randomBytes(4).toString("hex")}.txt`,
 	);
 	const stderr = runner.stderr ? `\n[stderr]\n${runner.stderr}` : "";
+	let file: FileHandle;
 	try {
-		await writeFile(path, `${runner.stdout_head}${stderr}`, {
-			mode: 0o600,
-			flag: "wx",
-		});
+		file = await open(path, "wx", 0o600);
+	} catch {
+		return "";
+	}
+	try {
+		await file.writeFile(`${runner.stdout_head}${stderr}`);
 		return path;
 	} catch {
 		await unlink(path).catch(() => undefined);
 		return "";
+	} finally {
+		await file.close().catch(() => undefined);
 	}
 };
 
