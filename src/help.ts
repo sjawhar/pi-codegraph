@@ -171,7 +171,7 @@ const hosted_section = (): string => {
 		"- `repo`: a GitHub repository as `owner/name`. Without `repo`, `ref` queries the repository of the local checkout's `origin`.",
 		"- `ref`: a branch, `pr:<N>` for a pull request head, or a commit SHA; default the repository's default branch.",
 		"- The answer starts with one line naming the repository, commit and ref. Your own GitHub credential (`git credential fill`) must be able to clone the repository.",
-		"- Without `repo` and `ref`, every action runs on the local checkout and sees your local edits.",
+		"- Without `repo` and `ref`, every action runs on the local checkout's index, which shows the code as of its last `init`, `index` or `sync`; edits made after that are not in it.",
 		"",
 		"```",
 		'codegraph({ action: "callers", symbol: "main", repo: "cybermonklabs/legion", ref: "pr:123" })',

@@ -81,4 +81,11 @@ describe("help page content", () => {
 			'codegraph({ action: "callers", symbol: "main", repo: "cybermonklabs/legion", ref: "pr:123" })',
 		);
 	});
+
+	test("given help page: should say a local action reads the index as of its last init, index or sync", () => {
+		expect(help_text).toContain(
+			"- Without `repo` and `ref`, every action runs on the local checkout's index, which shows the code as of its last `init`, `index` or `sync`; edits made after that are not in it.",
+		);
+		expect(help_text).not.toContain("sees your local edits");
+	});
 });
