@@ -117,6 +117,7 @@ describe("route_action: hosted routing", () => {
 		expect(vi.mocked(run_codegraph)).not.toHaveBeenCalled();
 		expect(token_reader).toHaveBeenCalledWith(
 			"github.com/cybermonklabs/legion",
+			process.cwd(),
 			undefined,
 		);
 	});
@@ -143,6 +144,11 @@ describe("route_action: hosted routing", () => {
 			argv: ["query", "x"],
 		});
 		expect(vi.mocked(run_codegraph)).not.toHaveBeenCalled();
+		expect(token_reader).toHaveBeenCalledWith(
+			"github.com/theorem-labs/agent-infra",
+			dir,
+			undefined,
+		);
 	});
 
 	test.each([

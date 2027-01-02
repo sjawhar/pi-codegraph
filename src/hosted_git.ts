@@ -165,17 +165,19 @@ const stop_fill = (child: ChildProcess): void => {
 
 /**
  * Asks git's credential helpers for the caller's token for
- * `https://github.com/<owner>/<name>.git`, without a terminal prompt. Returns
- * undefined when no helper has one, at the deadline, or when `signal` aborts;
- * then it stops git and the helpers it started.
+ * `https://github.com/<owner>/<name>.git`, without a terminal prompt, with
+ * `cwd` as git's directory so a checkout's own credential config counts.
+ * Returns undefined when no helper has one, at the deadline, or when `signal`
+ * aborts; then it stops git and the helpers it started.
  */
 export const git_credential_token = (
 	repo: string,
-	options: { timeout_ms: number; signal?: AbortSignal },
+	options: { timeout_ms: number; cwd?: string; signal?: AbortSignal },
 ): Promise<string | undefined> =>
 	new Promise((resolve) => {
 		const path = `${repo.replace(/^github\.com\//, "")}.git`;
 		const child = spawn("git", ["credential", "fill"], {
+			cwd: options.cwd,
 			env: {
 				...process.env,
 				GIT_TERMINAL_PROMPT: "0",

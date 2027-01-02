@@ -218,6 +218,23 @@ describe("git_credential_token", () => {
 		expect(request).toContain("path=cybermonklabs/legion.git\n");
 	});
 
+	test("given a helper that only the checkout's own config names: should ask it when run in that checkout", async () => {
+		const seen = use_helper(
+			"printf 'username=x-access-token\\npassword=ghs_checkout\\n'",
+		);
+		const helper = join(seen, "..", "helper.sh");
+		isolate_git("[credential]\n\thelper =\n");
+		const dir = mkdtempSync(join(scratch, "checkout-"));
+		execFileSync("git", ["init", "-q", dir]);
+		execFileSync("git", ["-C", dir, "config", "credential.helper", helper]);
+		expect(
+			await git_credential_token("github.com/o/n", {
+				timeout_ms: 10_000,
+				cwd: dir,
+			}),
+		).toBe("ghs_checkout");
+	});
+
 	test("given no helper has a token: should return undefined without prompting", async () => {
 		use_helper("exit 0");
 		expect(

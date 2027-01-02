@@ -46,8 +46,13 @@ const CANCELLED = "The hosted CodeGraph call was cancelled.";
 
 /** Seams a test replaces: the credential reader, the deadline, the reply cap. */
 export const HOSTED = {
-	read_token: (repo: string, signal?: AbortSignal) =>
-		git_credential_token(repo, { timeout_ms: CREDENTIAL_TIMEOUT_MS, signal }),
+	/** Runs `git credential fill` in `dir`, so the checkout's own config counts. */
+	read_token: (repo: string, dir: string, signal?: AbortSignal) =>
+		git_credential_token(repo, {
+			timeout_ms: CREDENTIAL_TIMEOUT_MS,
+			cwd: dir,
+			signal,
+		}),
 	timeout_ms: 90_000,
 	/** The service caps stdout at 8 MiB; JSON escapes can grow it. */
 	max_reply_bytes: 64 * 1024 * 1024,
@@ -62,7 +67,13 @@ export type HostedReply =
 	| { ok: true; http_status: number; body: Record<string, unknown> }
 	| { ok: false; text: string };
 
-type Target = { repo: string; ref: string; argv: readonly string[] };
+/** What a hosted call asks, and the checkout directory it runs git in. */
+type Target = {
+	repo: string;
+	ref: string;
+	argv: readonly string[];
+	dir: string;
+};
 
 const text_of = (value: unknown): string =>
 	typeof value === "string" ? value : "";
@@ -86,6 +97,8 @@ const resolve_target = async (
 	}
 	const ref = text_of(params.ref);
 	const asked = text_of(params.repo);
+	const project_path = text_of(params.project_path);
+	const dir = project_path ? resolve(project_path) : process.cwd();
 	let repo: string | undefined;
 	if (asked.length > 0) {
 		repo = parse_github_repo(asked);
@@ -93,8 +106,6 @@ const resolve_target = async (
 			return `CodeGraph did not run ${action}: repo "${asked}" is not a GitHub repository; pass owner/name, such as cybermonklabs/legion.`;
 		}
 	} else {
-		const project_path = text_of(params.project_path);
-		const dir = project_path ? resolve(project_path) : process.cwd();
 		repo = await read_origin_repo(dir, signal);
 		if (signal?.aborted) return CANCELLED;
 		if (!repo) {
@@ -102,7 +113,7 @@ const resolve_target = async (
 		}
 	}
 	const argv = descriptor.build_args({ ...params, project_path: undefined });
-	return { repo, ref, argv };
+	return { repo, ref, argv, dir };
 };
 
 /** Reads an error's most specific cause: a system code, else a message. */
@@ -244,7 +255,7 @@ const send = async (
 	target: Target,
 	signal?: AbortSignal,
 ): Promise<HostedReply> => {
-	const token = await HOSTED.read_token(target.repo, signal);
+	const token = await HOSTED.read_token(target.repo, target.dir, signal);
 	if (signal?.aborted) return { ok: false, text: CANCELLED };
 	if (!token) {
 		return {
