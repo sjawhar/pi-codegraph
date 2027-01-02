@@ -59,6 +59,15 @@ export type RunnerResult = {
 /** Receives a line the tool shows while the action waits or works. */
 export type ProgressReport = (text: string) => void;
 
+/** How the runner treats a call. */
+export type RunOptions = {
+	/**
+	 * The init installs a listed checkout's central base, which the image's
+	 * launcher does instead of a full build: it waits for no memory.
+	 */
+	readonly base?: boolean;
+};
+
 const READ_DEADLINE_MS = 10 * 60_000;
 const INDEX_DEADLINE_MS = 30 * 60_000;
 const STOP_GRACE_MS = 15_000;
@@ -88,6 +97,7 @@ const RANDOM_BYTES_LENGTH = 4;
  * @param cwd - Working directory. Defaults to `process.cwd()`.
  * @param signal - Abort signal used to stop an in-flight CodeGraph process.
  * @param report - Receives the lines a waiting full build shows.
+ * @param options - How the runner treats this call.
  * @returns Promise resolving to structured runner result.
  */
 export const run_codegraph = (
@@ -95,6 +105,7 @@ export const run_codegraph = (
 	cwd?: string,
 	signal?: AbortSignal,
 	report?: ProgressReport,
+	options?: RunOptions,
 ): Promise<RunnerResult> =>
 	new Promise<RunnerResult>((resolve) => {
 		const action = args[0] ?? "unknown";
@@ -294,8 +305,9 @@ export const run_codegraph = (
 						action,
 						root: dirname(directory),
 						needs_memory: async () =>
-							action === "index" ||
-							!(await index_initialized(directory, background.signal)),
+							!options?.base &&
+							(action === "index" ||
+								!(await index_initialized(directory, background.signal))),
 					},
 					background.signal,
 					(text) => report?.(text),
