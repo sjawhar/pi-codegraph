@@ -26,6 +26,7 @@ import {
 } from "vitest";
 import {
 	git_credential_token,
+	parse_github_remote,
 	parse_github_repo,
 	read_origin_repo,
 } from "./hosted_git";
@@ -68,6 +69,7 @@ describe("parse_github_repo", () => {
 		],
 		["ssh://git@github.com:22/sjawhar/dotfiles", "github.com/sjawhar/dotfiles"],
 		["git://github.com/o/my.repo_name-1", "github.com/o/my.repo_name-1"],
+		["ssh://git@ssh.github.com:443/o/n.git", "github.com/o/n"],
 	])("given %s: should return %s", (value, expected) => {
 		expect(parse_github_repo(value)).toBe(expected);
 	});
@@ -86,6 +88,27 @@ describe("parse_github_repo", () => {
 		"/work/src/legion",
 	])("given %j: should return undefined", (value) => {
 		expect(parse_github_repo(value)).toBeUndefined();
+	});
+});
+
+describe("parse_github_remote", () => {
+	test.each([
+		["git@github.com:o/n.git", "github.com/o/n"],
+		["https://github.com/o/n", "github.com/o/n"],
+		["ssh://git@ssh.github.com:443/o/n.git", "github.com/o/n"],
+		["git+ssh://git@github.com/o/n", "github.com/o/n"],
+	])("given remote %s: should return %s", (value, expected) => {
+		expect(parse_github_remote(value)).toBe(expected);
+	});
+
+	test.each([
+		"mirrors/legion.git",
+		"github.com/o/n",
+		"o/n",
+		"file:///srv/github.com/o/n",
+		"/srv/git/o/n.git",
+	])("given remote %j, which git reads as a path or file URL: should return undefined", (value) => {
+		expect(parse_github_remote(value)).toBeUndefined();
 	});
 });
 
@@ -143,6 +166,23 @@ describe("read_origin_repo", () => {
 		expect(
 			await read_origin_repo(mkdtempSync(join(scratch, "plain-"))),
 		).toBeUndefined();
+	});
+
+	test("given an origin that is a relative path: should return undefined, not read it as owner/name", async () => {
+		expect(
+			await read_origin_repo(checkout("mirrors/legion.git")),
+		).toBeUndefined();
+	});
+
+	test("given an insteadOf rule that moves a GitHub origin to a local mirror: should use the configured GitHub URL", async () => {
+		isolate_git('[url "/srv/mirrors/"]\n\tinsteadOf = https://github.com/\n');
+		const dir = checkout("https://github.com/cybermonklabs/legion.git");
+		expect(await read_origin_repo(dir)).toBe("github.com/cybermonklabs/legion");
+	});
+
+	test("given an aborted signal: should return undefined", async () => {
+		const dir = checkout("git@github.com:cybermonklabs/legion.git");
+		expect(await read_origin_repo(dir, AbortSignal.abort())).toBeUndefined();
 	});
 });
 

@@ -8,6 +8,7 @@ import type {
 	ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { DESCRIPTORS } from "./descriptors";
+import { wants_hosted } from "./hosted";
 import { UNSUPPORTED } from "./unsupported";
 
 /**
@@ -72,9 +73,10 @@ export const render_call = (...all_args: unknown[]): RenderText => {
 		return text;
 	}
 
-	const parts = descriptor.build_args?.(args) ?? [
-		descriptor.cli_command || descriptor.render_label.toLowerCase(),
-	];
+	const hosted = wants_hosted(args);
+	const parts = descriptor.build_args?.(
+		hosted ? { ...args, project_path: undefined } : args,
+	) ?? [descriptor.cli_command || descriptor.render_label.toLowerCase()];
 	const segments = [theme.fg("toolTitle", theme.bold("codegraph"))];
 	for (const [index, part] of parts.entries()) {
 		const display = format_part(part);
@@ -85,6 +87,13 @@ export const render_call = (...all_args: unknown[]): RenderText => {
 		} else {
 			segments.push(display);
 		}
+	}
+	if (hosted) {
+		const repo =
+			typeof args.repo === "string" && args.repo ? args.repo : "origin";
+		const ref =
+			typeof args.ref === "string" && args.ref ? ` @ ${args.ref}` : "";
+		segments.push(theme.fg("dim", `[hosted ${repo}${ref}]`));
 	}
 	text.setText(segments.join(" "));
 	return text;

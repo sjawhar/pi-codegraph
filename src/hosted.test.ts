@@ -59,6 +59,7 @@ const text_from = (result: AgentToolResult<unknown>): string =>
 
 const read_token = HOSTED.read_token;
 const timeout_ms = HOSTED.timeout_ms;
+const max_reply_bytes = HOSTED.max_reply_bytes;
 let service: FakeService;
 const token_reader = vi.fn(async () => TOKEN as string | undefined);
 
@@ -68,6 +69,7 @@ beforeAll(async () => {
 afterAll(async () => {
 	HOSTED.read_token = read_token;
 	HOSTED.timeout_ms = timeout_ms;
+	HOSTED.max_reply_bytes = max_reply_bytes;
 	await service.close();
 });
 beforeEach(() => {
@@ -76,6 +78,7 @@ beforeEach(() => {
 	token_reader.mockClear();
 	HOSTED.read_token = token_reader;
 	HOSTED.timeout_ms = timeout_ms;
+	HOSTED.max_reply_bytes = max_reply_bytes;
 	vi.stubEnv("CODEGRAPH_QUERY_URL", service.url);
 });
 afterEach(() => {
@@ -173,6 +176,18 @@ describe("route_action: hosted answer", () => {
 		expect(text_from(result)).toContain(details.output_path);
 		rmSync(details.output_path);
 	});
+
+	test("given a failed command with stderr over the display limit: should keep that stderr in the file", async () => {
+		const stderr = `${Array.from({ length: 4_000 }, (_, i) => `error ${i}`).join("\n")}\n`;
+		service.reply = {
+			status: 200,
+			body: answered({ exitCode: 1, stdout: "", stderr }),
+		};
+		const result = await route_action(CALL);
+		const details = result.details as { output_path: string };
+		expect(readFileSync(details.output_path, "utf8")).toContain(stderr);
+		rmSync(details.output_path);
+	});
 });
 
 describe("route_action: hosted refusals and errors", () => {
@@ -231,13 +246,56 @@ describe("route_action: hosted refusals and errors", () => {
 		[
 			"a body that is not JSON",
 			{ status: 502, raw: "<html>Bad Gateway</html>" },
-			"The hosted CodeGraph service gave HTTP 502 with a body that is not JSON.",
+			"The hosted CodeGraph service gave HTTP 502 with a body that is not a JSON object.",
+		],
+		[
+			"a JSON body that is not an object",
+			{ status: 500, raw: "[]" },
+			"The hosted CodeGraph service gave HTTP 500 with a body that is not a JSON object.",
+		],
+		[
+			"a reason on two lines",
+			{ status: 500, body: { reason: "First error.\nSecond error." } },
+			"The hosted CodeGraph service failed with HTTP 500: First error. Second error.",
+		],
+		[
+			"an answer for another repository",
+			{ status: 200, body: answered({ repo: "github.com/o/other" }) },
+			`The hosted CodeGraph service answered for github.com/o/other, not ${REPO}.`,
+		],
+		[
+			"an answer that names no commit",
+			{ status: 200, body: { state: "answered", stdout: "x" } },
+			"The hosted CodeGraph service gave an answer that names no commit.",
 		],
 	] as Array<
 		[string, FakeReply, string]
 	>)("given %s: should say so in one sentence", async (_label, reply, expected) => {
 		service.reply = reply;
 		expect(text_from(await route_action(CALL))).toBe(expected);
+	});
+
+	test("given a reply over the size limit: should stop reading and say so", async () => {
+		HOSTED.max_reply_bytes = 1024;
+		service.reply = {
+			status: 200,
+			body: answered({ stdout: "x".repeat(4096) }),
+		};
+		expect(text_from(await route_action(CALL))).toBe(
+			"The hosted CodeGraph service gave a reply over 1024 bytes.",
+		);
+	});
+
+	test("given a CODEGRAPH_QUERY_URL with a password: should refuse without showing it and send nothing", async () => {
+		vi.stubEnv(
+			"CODEGRAPH_QUERY_URL",
+			service.url.replace("http://", "http://user:example-secret@"),
+		);
+		const text = text_from(await route_action(CALL));
+		expect(text).toBe(
+			"CODEGRAPH_QUERY_URL must not hold a user name or password.",
+		);
+		expect(service.seen).toHaveLength(0);
 	});
 
 	test("given no GitHub credential: should say so and send nothing", async () => {
@@ -303,8 +361,27 @@ describe("route_action: hosted token", () => {
 		expect(service.seen[0]?.url).not.toContain(TOKEN);
 	});
 
+	test("given a service that redirects elsewhere: should not follow, so the token reaches no other host", async () => {
+		const elsewhere = await start_fake_service();
+		service.reply = {
+			status: 307,
+			raw: "",
+			headers: { location: `${elsewhere.url}/v1/query` },
+		};
+		const text = text_from(await route_action(CALL));
+		await elsewhere.close();
+		expect(elsewhere.seen).toHaveLength(0);
+		expect(text).toBe(
+			"The hosted CodeGraph service gave HTTP 307 with a body that is not a JSON object.",
+		);
+	});
+
 	test.each([
 		{ status: 200, body: answered() },
+		{
+			status: 200,
+			body: answered({ stdout: `echo ${TOKEN}\n`, stderr: TOKEN }),
+		},
 		{
 			status: 202,
 			body: {
@@ -315,15 +392,31 @@ describe("route_action: hosted token", () => {
 				etaSeconds: 9,
 			},
 		},
-		{ status: 403, body: { state: "refused", reason: "cannot clone" } },
-		{ status: 500, body: {} },
-		{ status: 502, raw: "nope" },
+		{ status: 403, body: { state: "refused", reason: `bad ${TOKEN}` } },
+		{ status: 500, body: { error: TOKEN } },
+		{ status: 502, raw: `Authorization: Bearer ${TOKEN}` },
 		"hang",
 	] as FakeReply[])("given reply %j: should keep the token out of the text and details", async (reply) => {
 		service.reply = reply;
 		HOSTED.timeout_ms = 300;
 		const result = await route_action(CALL);
 		expect(JSON.stringify(result)).not.toContain(TOKEN);
+	});
+
+	test("given a long answer that echoes the token: should keep it out of the saved file", async () => {
+		const stdout = `${TOKEN}\n${"line\n".repeat(4_000)}`;
+		service.reply = { status: 200, body: answered({ stdout }) };
+		const result = await route_action(CALL);
+		const details = result.details as { output_path: string };
+		const saved = readFileSync(details.output_path, "utf8");
+		rmSync(details.output_path);
+		expect(saved).not.toContain(TOKEN);
+		expect(saved).toContain("line\n");
+	});
+
+	test("given a raw request whose reply echoes the token: should return the body without it", async () => {
+		service.reply = { status: 403, body: { reason: TOKEN } };
+		expect(JSON.stringify(await request_hosted(CALL))).not.toContain(TOKEN);
 	});
 });
 

@@ -7,11 +7,11 @@
  * with JSON `{repo, ref, argv}` and the caller's own GitHub token from
  * `git credential fill` as the bearer token. `argv` is what `build_args` gives
  * the local run, without `--path`. The token goes only into that header: never
- * into a result, a log or a file.
+ * into a result, a log or a file; a reply that echoes it has it replaced.
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -21,7 +21,7 @@ import {
 	parse_github_repo,
 	read_origin_repo,
 } from "./hosted_git";
-import { format_output } from "./output";
+import { format_output, type RunnerResult } from "./output";
 
 /** The query service inside cluster theorem-us-central1. */
 const DEFAULT_QUERY_URL =
@@ -36,11 +36,21 @@ const MAX_REASON_LENGTH = 300;
 /** Length of a commit as the result names it. */
 const SHORT_COMMIT = 12;
 
-/** Seams a test replaces: the credential reader and the request deadline. */
+/** A full commit ID: SHA-1 or SHA-256, in hex. */
+const COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** What replaces the caller's token wherever a reply echoes it. */
+const REDACTED = "[redacted]";
+
+const CANCELLED = "The hosted CodeGraph call was cancelled.";
+
+/** Seams a test replaces: the credential reader, the deadline, the reply cap. */
 export const HOSTED = {
 	read_token: (repo: string, signal?: AbortSignal) =>
 		git_credential_token(repo, { timeout_ms: CREDENTIAL_TIMEOUT_MS, signal }),
 	timeout_ms: 90_000,
+	/** The service caps stdout at 8 MiB; JSON escapes can grow it. */
+	max_reply_bytes: 64 * 1024 * 1024,
 };
 
 /** The service base URL: `CODEGRAPH_QUERY_URL`, else the in-cluster address. */
@@ -61,20 +71,17 @@ const text_of = (value: unknown): string =>
 export const wants_hosted = (params: Record<string, unknown>): boolean =>
 	text_of(params.repo).length > 0 || text_of(params.ref).length > 0;
 
-/** The actions that take `repo` and `ref`, in descriptor order. */
-const hosted_actions = (): string[] =>
-	Object.values(DESCRIPTORS)
-		.filter((descriptor) => descriptor.optional.includes("repo"))
-		.map((descriptor) => descriptor.action);
-
 /** Resolves the repository, ref and argv of a hosted call, or a refusal. */
 const resolve_target = async (
 	params: Record<string, unknown>,
+	signal?: AbortSignal,
 ): Promise<Target | string> => {
 	const action = text_of(params.action);
 	const descriptor: ActionDescriptor | undefined = DESCRIPTORS[action];
 	if (!descriptor?.build_args || !descriptor.optional.includes("repo")) {
-		const actions = hosted_actions();
+		const actions = Object.values(DESCRIPTORS)
+			.filter((entry) => entry.optional.includes("repo"))
+			.map((entry) => entry.action);
 		return `CodeGraph action "${action}" runs on the local checkout only; repo and ref work with ${actions.slice(0, -1).join(", ")} and ${actions.at(-1)}.`;
 	}
 	const ref = text_of(params.ref);
@@ -88,7 +95,8 @@ const resolve_target = async (
 	} else {
 		const project_path = text_of(params.project_path);
 		const dir = project_path ? resolve(project_path) : process.cwd();
-		repo = await read_origin_repo(dir);
+		repo = await read_origin_repo(dir, signal);
+		if (signal?.aborted) return CANCELLED;
 		if (!repo) {
 			return `CodeGraph did not run ${action} at ref "${ref}": ${dir} has no GitHub origin remote, so pass repo: "owner/name" too.`;
 		}
@@ -109,25 +117,57 @@ const cause_of = (error: unknown): string => {
 	return error instanceof Error ? error.message : String(error);
 };
 
+/** The query endpoint, or a refusal for a base URL the tool cannot use. */
+const query_endpoint = (): URL | string => {
+	let base: URL;
+	try {
+		base = new URL(`${query_url().replace(/\/+$/, "")}/`);
+	} catch {
+		return "CODEGRAPH_QUERY_URL is not a URL.";
+	}
+	if (base.username || base.password) {
+		return "CODEGRAPH_QUERY_URL must not hold a user name or password.";
+	}
+	return new URL("v1/query", base);
+};
+
+/** Reads a reply body as UTF-8, or undefined once it passes `limit` bytes. */
+const read_capped = async (
+	response: Response,
+	limit: number,
+): Promise<string | undefined> => {
+	const reader = response.body?.getReader();
+	if (!reader) return "";
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) break;
+		size += value.byteLength;
+		if (size > limit) {
+			await reader.cancel();
+			return undefined;
+		}
+		chunks.push(value);
+	}
+	return Buffer.concat(chunks).toString("utf8");
+};
+
 /** Posts one query to the service and reads its JSON reply. */
 const post_query = async (
 	target: Target,
 	token: string,
 	signal?: AbortSignal,
 ): Promise<HostedReply> => {
-	let endpoint: URL;
-	try {
-		endpoint = new URL("v1/query", `${query_url().replace(/\/+$/, "")}/`);
-	} catch {
-		return { ok: false, text: "CODEGRAPH_QUERY_URL is not a URL." };
-	}
+	const endpoint = query_endpoint();
+	if (typeof endpoint === "string") return { ok: false, text: endpoint };
 	const deadline = AbortSignal.timeout(HOSTED.timeout_ms);
 	const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	const body: Record<string, unknown> = { repo: target.repo };
 	if (target.ref) body.ref = target.ref;
 	body.argv = target.argv;
 	let response: Response;
-	let raw: string;
+	let raw: string | undefined;
 	try {
 		response = await fetch(endpoint, {
 			method: "POST",
@@ -136,13 +176,13 @@ const post_query = async (
 				"content-type": "application/json",
 			},
 			body: JSON.stringify(body),
+			// A redirect could carry the token to another host.
+			redirect: "manual",
 			signal: stop,
 		});
-		raw = await response.text();
+		raw = await read_capped(response, HOSTED.max_reply_bytes);
 	} catch (error) {
-		if (signal?.aborted) {
-			return { ok: false, text: "The hosted CodeGraph call was cancelled." };
-		}
+		if (signal?.aborted) return { ok: false, text: CANCELLED };
 		if (deadline.aborted) {
 			return {
 				ok: false,
@@ -151,11 +191,17 @@ const post_query = async (
 		}
 		return {
 			ok: false,
-			text: `Could not reach the hosted CodeGraph service at ${endpoint.origin}: ${cause_of(error)}.`,
+			text: `Could not reach the hosted CodeGraph service at ${endpoint.origin}: ${cause_of(error).replaceAll(token, REDACTED)}.`,
+		};
+	}
+	if (raw === undefined) {
+		return {
+			ok: false,
+			text: `The hosted CodeGraph service gave a reply over ${HOSTED.max_reply_bytes} bytes.`,
 		};
 	}
 	try {
-		const parsed: unknown = JSON.parse(raw);
+		const parsed: unknown = JSON.parse(raw.replaceAll(token, REDACTED));
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 			return {
 				ok: true,
@@ -168,7 +214,7 @@ const post_query = async (
 	}
 	return {
 		ok: false,
-		text: `The hosted CodeGraph service gave HTTP ${response.status} with a body that is not JSON.`,
+		text: `The hosted CodeGraph service gave HTTP ${response.status} with a body that is not a JSON object.`,
 	};
 };
 
@@ -178,9 +224,7 @@ const send = async (
 	signal?: AbortSignal,
 ): Promise<HostedReply> => {
 	const token = await HOSTED.read_token(target.repo, signal);
-	if (signal?.aborted) {
-		return { ok: false, text: "The hosted CodeGraph call was cancelled." };
-	}
+	if (signal?.aborted) return { ok: false, text: CANCELLED };
 	if (!token) {
 		return {
 			ok: false,
@@ -192,31 +236,30 @@ const send = async (
 
 /**
  * Sends a read action to the hosted service and returns its HTTP status and
- * JSON body unchanged, or the sentence the tool gives when it sends nothing or
- * gets no JSON. The acceptance test compares `body.stdout` byte for byte.
+ * JSON body unchanged (except the caller's token, if echoed), or the sentence
+ * the tool gives when it sends nothing or gets no JSON object. The acceptance
+ * test compares `body.stdout` byte for byte.
  */
 export const request_hosted = async (
 	params: Record<string, unknown>,
 	signal?: AbortSignal,
 ): Promise<HostedReply> => {
-	const target = await resolve_target(params);
+	const target = await resolve_target(params, signal);
 	return typeof target === "string"
 		? { ok: false, text: target }
 		: send(target, signal);
 };
 
-/** A service reason as a clause: trimmed, capped, with no final period. */
-const reason_of = (body: Record<string, unknown>): string => {
-	const reason = text_of(body.reason) || text_of(body.error);
-	const clause = reason.trim().replace(/\.+$/, "");
-	return clause.length > MAX_REASON_LENGTH
-		? `${clause.slice(0, MAX_REASON_LENGTH)}…`
-		: clause;
-};
-
+/** A service reason as one clause: one line, capped, with no final period. */
 const with_reason = (body: Record<string, unknown>): string => {
-	const reason = reason_of(body);
-	return reason ? `: ${reason}` : "";
+	const reason = (text_of(body.reason) || text_of(body.error))
+		.replace(/\s+/g, " ")
+		.trim()
+		.replace(/\.+$/, "");
+	if (!reason) return "";
+	return reason.length > MAX_REASON_LENGTH
+		? `: ${reason.slice(0, MAX_REASON_LENGTH)}…`
+		: `: ${reason}`;
 };
 
 const short = (commit: string): string => commit.slice(0, SHORT_COMMIT);
@@ -231,18 +274,43 @@ const sentence = (text: string): AgentToolResult<Record<string, unknown>> => ({
 });
 
 /**
- * Formats an answered query as a local run of the same action would be, with
- * the whole stdout in a private temporary file when the text is truncated.
+ * Keeps a truncated answer's whole output, stdout then stderr as a local
+ * run's file holds both, in a new private temporary file. Returns its path,
+ * or "" when it cannot be written.
  */
+const save_output = async (
+	action: string,
+	runner: RunnerResult,
+): Promise<string> => {
+	const path = join(
+		tmpdir(),
+		`codegraph-hosted-${action}-${Date.now()}-${randomBytes(4).toString("hex")}.txt`,
+	);
+	const stderr = runner.stderr ? `\n[stderr]\n${runner.stderr}` : "";
+	try {
+		await writeFile(path, `${runner.stdout_head}${stderr}`, {
+			mode: 0o600,
+			flag: "wx",
+		});
+		return path;
+	} catch {
+		await unlink(path).catch(() => undefined);
+		return "";
+	}
+};
+
+/** Formats an answered query as a local run of the same action would be. */
 const format_answer = async (
 	action: string,
 	body: Record<string, unknown>,
 	{ repo, ref }: Target,
 ): Promise<AgentToolResult<Record<string, unknown>>> => {
 	const commit = text_of(body.commit);
-	const requested = text_of(body.requestedCommit) || commit;
+	const requested = COMMIT_RE.test(text_of(body.requestedCommit))
+		? text_of(body.requestedCommit)
+		: commit;
 	const stdout = text_of(body.stdout);
-	const runner = {
+	const runner: RunnerResult = {
 		stdout_head: stdout,
 		stderr: text_of(body.stderr),
 		exit_code: typeof body.exitCode === "number" ? body.exitCode : -1,
@@ -250,19 +318,9 @@ const format_answer = async (
 	};
 	let formatted = format_output(runner, { action });
 	if (formatted.details.truncated) {
-		const path = join(
-			tmpdir(),
-			`codegraph-hosted-${action}-${Date.now()}-${randomBytes(4).toString("hex")}.txt`,
-		);
-		const saved = await writeFile(path, stdout, { mode: 0o600 }).then(
-			() => true,
-			() => false,
-		);
-		if (saved) {
-			formatted = format_output(
-				{ ...runner, temp_file_path: path },
-				{ action },
-			);
+		const temp_file_path = await save_output(action, runner);
+		if (temp_file_path) {
+			formatted = format_output({ ...runner, temp_file_path }, { action });
 		}
 	}
 	const head = `Hosted CodeGraph answer for ${repo} at ${short(commit)} (${ref_label(ref)})`;
@@ -289,6 +347,21 @@ const format_answer = async (
 	};
 };
 
+/** Why an `answered` reply cannot be shown as the answer asked for, if so. */
+const answer_problem = (
+	body: Record<string, unknown>,
+	repo: string,
+): string | undefined => {
+	const answered_repo = text_of(body.repo);
+	if (answered_repo && answered_repo.toLowerCase() !== repo.toLowerCase()) {
+		return `The hosted CodeGraph service answered for ${answered_repo}, not ${repo}.`;
+	}
+	if (!COMMIT_RE.test(text_of(body.commit))) {
+		return "The hosted CodeGraph service gave an answer that names no commit.";
+	}
+	return undefined;
+};
+
 /** The one sentence for a reply that is not an answer. */
 const reply_sentence = (
 	http_status: number,
@@ -298,7 +371,7 @@ const reply_sentence = (
 ): string => {
 	if (http_status === 202 && body.state === "preparing") {
 		const requested = text_of(body.requestedCommit);
-		const at = requested ? ` at ${short(requested)}` : "";
+		const at = COMMIT_RE.test(requested) ? ` at ${short(requested)}` : "";
 		const eta =
 			typeof body.etaSeconds === "number"
 				? `ask again in about ${body.etaSeconds} seconds`
@@ -337,12 +410,15 @@ export const run_hosted = async (
 	params: Record<string, unknown>,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<Record<string, unknown>>> => {
-	const target = await resolve_target(params);
+	const target = await resolve_target(params, signal);
 	if (typeof target === "string") return sentence(target);
 	const reply = await send(target, signal);
 	if (!reply.ok) return sentence(reply.text);
 	if (reply.http_status === 200 && reply.body.state === "answered") {
-		return format_answer(action, reply.body, target);
+		const problem = answer_problem(reply.body, target.repo);
+		return problem
+			? sentence(problem)
+			: format_answer(action, reply.body, target);
 	}
 	return sentence(
 		reply_sentence(reply.http_status, reply.body, target.repo, target.ref),

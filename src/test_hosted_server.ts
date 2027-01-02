@@ -19,10 +19,13 @@ export type SeenRequest = {
 	body: string;
 };
 
-/** How the fake service answers: an HTTP status and a body, or no answer. */
+/**
+ * How the fake service answers: an HTTP status with a JSON body or raw text
+ * and optional extra headers, or no answer.
+ */
 export type FakeReply =
-	| { status: number; body: unknown }
-	| { status: number; raw: string }
+	| { status: number; body: unknown; headers?: Record<string, string> }
+	| { status: number; raw: string; headers?: Record<string, string> }
 	| "hang";
 
 /** A running fake service. */
@@ -64,7 +67,10 @@ export const start_fake_service = async (): Promise<FakeService> => {
 				return;
 			}
 			const text = "raw" in reply ? reply.raw : JSON.stringify(reply.body);
-			response.writeHead(reply.status, { "content-type": "application/json" });
+			response.writeHead(reply.status, {
+				"content-type": "application/json",
+				...reply.headers,
+			});
 			response.end(text);
 		});
 	});

@@ -163,6 +163,30 @@ describe("renderCall", () => {
 		expect(lines.length).toBeGreaterThan(0);
 		expect(lines.join("").length).toBeGreaterThan(0);
 	});
+
+	test("given repo and ref: should show the hosted target and no local --path", () => {
+		const args = {
+			action: "files",
+			repo: "o/n",
+			ref: "pr:42",
+			project_path: "/work/other",
+		};
+		const text = render_call(args, mock_theme, make_ctx({ args }))
+			.render(120)
+			.join(" ");
+
+		expect(text).toContain("⟨dim⟩[hosted o/n @ pr:42]⟨/dim⟩");
+		expect(text).not.toContain("--path");
+	});
+
+	test("given ref alone: should show the hosted target as the checkout's origin", () => {
+		const args = { action: "callers", symbol: "main", ref: "main" };
+		const text = render_call(args, mock_theme, make_ctx({ args }))
+			.render(120)
+			.join(" ");
+
+		expect(text).toContain("⟨dim⟩[hosted origin @ main]⟨/dim⟩");
+	});
 });
 
 describe("renderResult", () => {

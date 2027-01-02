@@ -13,11 +13,20 @@ const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 /** A GitHub repository name. */
 const NAME_RE = /^[A-Za-z0-9._-]+$/;
 
-/** A URL with a scheme, such as `https://` or `ssh://`. */
-const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+/** A URL with a scheme: `<scheme>://<rest>`. */
+const SCHEME_RE = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(.*)$/;
 
-/** The scp-like form `[user@]host:path`. */
-const SCP_RE = /^(?:[^/@:]+@)?([^/:]+):(.*)$/;
+/** The schemes git fetches over the network; `file://` and paths are local. */
+const NETWORK_SCHEMES = ["https", "http", "ssh", "git", "git+ssh", "ssh+git"];
+
+/** The scp-like form `[user@]host:path`, with no slash in the host. */
+const SCP_RE = /^(?:[^@/]+@)?([^:/]+):(?!\/\/)(.+)$/;
+
+/** `owner/name` or `github.com/owner/name`, as the `repo` field takes it. */
+const BARE_REPO_RE = /^(?:github\.com\/)?([^/:@]+\/[^/:@]+?)\/*$/i;
+
+/** GitHub's hosts for git: SSH over port 443 uses `ssh.github.com`. */
+const GITHUB_HOSTS = ["github.com", "ssh.github.com"];
 
 /** Deadline for reading a checkout's origin URL. */
 const ORIGIN_TIMEOUT_MS = 10_000;
@@ -25,64 +34,105 @@ const ORIGIN_TIMEOUT_MS = 10_000;
 /** Whether a child can lead its own process group (not on Windows). */
 const GROUPS = process.platform !== "win32";
 
-/** Splits a remote or `repo` value into its host and path, if it has that shape. */
-const host_and_path = (
-	value: string,
-): { host: string; path: string } | undefined => {
-	if (SCHEME_RE.test(value)) {
-		try {
-			const url = new URL(value);
-			return { host: url.hostname, path: url.pathname };
-		} catch {
-			return undefined;
-		}
-	}
-	const scp = SCP_RE.exec(value);
-	if (scp) return { host: scp[1] ?? "", path: scp[2] ?? "" };
-	const parts = value.split("/");
-	if (parts.length === 2) return { host: "github.com", path: value };
-	if (parts.length === 3) {
-		return { host: parts[0] ?? "", path: parts.slice(1).join("/") };
-	}
-	return undefined;
-};
-
-/**
- * Returns `github.com/<owner>/<name>` for a GitHub remote URL (https, ssh,
- * scp-like, git), `github.com/<owner>/<name>` or `<owner>/<name>`, else
- * undefined. It drops the user, port, scheme and a trailing `.git` or `/`.
- */
-export const parse_github_repo = (value: string): string | undefined => {
-	const found = host_and_path(value.trim().replace(/\/+$/, ""));
-	if (found?.host.toLowerCase() !== "github.com") return undefined;
-	const segments = found.path.replace(/^\/+|\/+$/g, "").split("/");
+/** `github.com/<owner>/<name>` for an `owner/name` path, after `.git` and slashes go. */
+const github_path = (path: string): string | undefined => {
+	const segments = path
+		.replace(/\/+$/, "")
+		.replace(/\.git$/, "")
+		.split("/")
+		.filter(Boolean);
 	if (segments.length !== 2) return undefined;
-	const owner = segments[0] ?? "";
-	const name = (segments[1] ?? "").replace(/\.git$/, "");
+	const [owner = "", name = ""] = segments;
 	if (!OWNER_RE.test(owner) || !NAME_RE.test(name)) return undefined;
 	if (name === "." || name === "..") return undefined;
 	return `github.com/${owner}/${name}`;
 };
 
 /**
- * Returns the GitHub repository of the first URL of the `origin` remote of the
- * checkout at `dir`, in the form git fetches from (after `insteadOf` rules),
- * else undefined: no checkout, no origin, or a remote not on GitHub.
+ * Returns `github.com/<owner>/<name>` for a git remote URL on GitHub (https,
+ * http, ssh, git, or the scp-like `git@github.com:owner/name`), else
+ * undefined. It drops the user, port, a trailing `.git` or `/`, and reads
+ * `ssh.github.com` as `github.com`, as the pod's base tool (f1) classifies an
+ * origin. A path or `file://` URL is never a GitHub repository, even when it
+ * looks like `owner/name`.
  */
-export const read_origin_repo = (dir: string): Promise<string | undefined> =>
+export const parse_github_remote = (url: string): string | undefined => {
+	const value = url.trim();
+	let host: string;
+	let path: string;
+	const scheme = SCHEME_RE.exec(value);
+	if (scheme) {
+		if (!NETWORK_SCHEMES.includes((scheme[1] ?? "").toLowerCase())) {
+			return undefined;
+		}
+		const rest = scheme[2] ?? "";
+		const slash = rest.indexOf("/");
+		if (slash < 0) return undefined;
+		const authority = rest.slice(0, slash);
+		host = authority.slice(authority.lastIndexOf("@") + 1).replace(/:\d*$/, "");
+		path = rest.slice(slash + 1);
+	} else {
+		const scp = SCP_RE.exec(value);
+		if (!scp) return undefined;
+		host = scp[1] ?? "";
+		path = scp[2] ?? "";
+	}
+	if (!GITHUB_HOSTS.includes(host.toLowerCase())) return undefined;
+	return github_path(path);
+};
+
+/**
+ * Returns `github.com/<owner>/<name>` for the `repo` field: `owner/name`,
+ * `github.com/owner/name`, or a GitHub remote URL; else undefined.
+ */
+export const parse_github_repo = (value: string): string | undefined => {
+	const bare = BARE_REPO_RE.exec(value.trim());
+	return bare ? github_path(bare[1] ?? "") : parse_github_remote(value);
+};
+
+/** Runs a short git query; undefined when it fails, times out or is aborted. */
+const git_output = (
+	args: readonly string[],
+	signal?: AbortSignal,
+): Promise<string | undefined> =>
 	new Promise((resolve) => {
 		execFile(
 			"git",
-			["-C", dir, "ls-remote", "--get-url", "origin"],
+			args,
 			{
 				timeout: ORIGIN_TIMEOUT_MS,
+				signal,
 				env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
 			},
-			(error, stdout) => {
-				resolve(error ? undefined : parse_github_repo(String(stdout)));
-			},
+			(error, stdout) => resolve(error ? undefined : String(stdout)),
 		);
 	});
+
+/**
+ * Returns the GitHub repository of the first URL of the `origin` remote of the
+ * checkout at `dir`: the URL git fetches from (after `insteadOf` rules), else
+ * the configured one when the former is not on GitHub (a local mirror, say).
+ * Undefined for no checkout, no origin, a remote not on GitHub, or an abort.
+ */
+export const read_origin_repo = async (
+	dir: string,
+	signal?: AbortSignal,
+): Promise<string | undefined> => {
+	// git echoes the name back when no remote of that name exists.
+	const effective = (
+		await git_output(["-C", dir, "ls-remote", "--get-url", "origin"], signal)
+	)?.trim();
+	const repo =
+		effective && effective !== "origin"
+			? parse_github_remote(effective)
+			: undefined;
+	if (repo || signal?.aborted) return repo;
+	const configured = await git_output(
+		["-C", dir, "config", "--get-all", "remote.origin.url"],
+		signal,
+	);
+	return parse_github_remote(configured?.split("\n")[0] ?? "");
+};
 
 /** Reads the `password=` value from `git credential fill` output. */
 const password_of = (output: string): string | undefined => {
@@ -95,16 +145,21 @@ const password_of = (output: string): string | undefined => {
 	return undefined;
 };
 
-/** Stops a credential fill and the helpers it started. */
+/** Most output `git credential fill` may give before the tool stops it. */
+const MAX_FILL_OUTPUT = 64 * 1024;
+
+/**
+ * Stops a credential fill that ran out of time or was cancelled, with the
+ * helpers it started: a detached child leads its own process group on Unix,
+ * so a helper that hangs, or one left holding git's output after git exited,
+ * goes too.
+ */
 const stop_fill = (child: ChildProcess): void => {
-	if (child.exitCode !== null || child.signalCode !== null) return;
 	try {
-		// A detached child leads its own process group on Unix, so a helper
-		// that hangs goes with git instead of staying behind.
 		if (GROUPS && child.pid) process.kill(-child.pid, "SIGKILL");
 		else child.kill("SIGKILL");
 	} catch {
-		child.kill("SIGKILL");
+		// The group has already gone.
 	}
 };
 
@@ -131,25 +186,26 @@ export const git_credential_token = (
 		});
 		let settled = false;
 		let output = "";
-		const finish = (token: string | undefined): void => {
+		const finish = (token: string | undefined, stop: boolean): void => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(deadline);
 			options.signal?.removeEventListener("abort", on_abort);
-			stop_fill(child);
+			if (stop) stop_fill(child);
 			resolve(token);
 		};
-		const on_abort = (): void => finish(undefined);
+		const on_abort = (): void => finish(undefined, true);
 		const deadline = setTimeout(on_abort, options.timeout_ms);
 		options.signal?.addEventListener("abort", on_abort, { once: true });
 		if (options.signal?.aborted) on_abort();
 		child.stdout.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => {
 			output += chunk;
+			if (output.length > MAX_FILL_OUTPUT) on_abort();
 		});
 		child.on("error", on_abort);
 		child.on("close", (code) =>
-			finish(code === 0 ? password_of(output) : undefined),
+			finish(code === 0 ? password_of(output) : undefined, false),
 		);
 		child.stdin.on("error", () => undefined);
 		child.stdin.end(`protocol=https\nhost=github.com\npath=${path}\n\n`);
