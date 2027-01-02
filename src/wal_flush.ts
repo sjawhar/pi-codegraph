@@ -20,10 +20,16 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 /** CodeGraph's database file name (its `DATABASE_FILENAME`). */
 const DATABASE_FILENAME = "codegraph.db";
+
+/**
+ * The container that holds the index in cgcow's cow mode, where
+ * `codegraph.db` is a pointer to it. The process holds this file open.
+ */
+const CONTAINER_NAME = /^codegraph\.db\.cgcow-[0-9a-f]{32}$/;
 
 /** A log this size or smaller is left alone: about SQLite's own automatic checkpoint. */
 export const WAL_FLOOR_BYTES = 4 * 1024 * 1024;
@@ -38,16 +44,23 @@ export type OpenDatabase = {
 	readonly ino: string;
 };
 
-/** What a stopped write leaves to flush, and the runtime that can open it. */
+/**
+ * What a stopped write leaves to flush, the runtime that can open it, and
+ * the preload that loads cgcow into that runtime, when the process had one.
+ */
 export type FlushTarget = {
 	readonly runtime: string;
+	readonly preload?: string;
 	readonly databases: readonly OpenDatabase[];
 };
 
 /**
- * The flush, run as `<runtime> -e WAL_FLUSH_SCRIPT <db> <dev> <ino>
- * <floor-bytes> <log> <hold-wait-ms>` on CodeGraph's own runtime, which has
- * `node:sqlite`. CommonJS, so `-e` runs it on any Node that CodeGraph supports.
+ * The flush, run as `<runtime> [--require <preload>] -e WAL_FLUSH_SCRIPT <db>
+ * <dev> <ino> <floor-bytes> <log> <hold-wait-ms>` on CodeGraph's own runtime,
+ * which has `node:sqlite`. CommonJS, so `-e` runs it on any Node that
+ * CodeGraph supports. A cgcow file (the pointer or the container) is opened
+ * only when `cgcow.so` is mapped in the flush process: a SQLite without cgcow
+ * that checkpoints a container's log writes pages over its header.
  */
 export const WAL_FLUSH_SCRIPT = `
 const fs = require("node:fs");
@@ -95,6 +108,23 @@ const write_run_holds = () =>
 		const cli = argv.findIndex((arg) => arg.endsWith("/codegraph.js") || arg.endsWith("/codegraph"));
 		return cli >= 0 && WRITE_ACTIONS.includes(argv[cli + 1]) && holds_database(pid);
 	});
+const cow_file = () => {
+	const head = Buffer.alloc(16);
+	const fd = fs.openSync(db, "r");
+	try {
+		fs.readSync(fd, head, 0, 16, 0);
+	} finally {
+		fs.closeSync(fd);
+	}
+	return ["CGCOW-CONTAINER1", "CGCOW-POINTER-1\\n"].includes(head.toString("latin1"));
+};
+const cgcow_loaded = () => {
+	try {
+		return fs.readFileSync("/proc/self/maps", "utf8").split("\\n").some((line) => line.endsWith("/cgcow.so"));
+	} catch {
+		return false;
+	}
+};
 const main = async () => {
 	let st;
 	try {
@@ -104,6 +134,9 @@ const main = async () => {
 	}
 	if (String(st.dev) !== dev || String(st.ino) !== ino) {
 		return record({ flush: "skipped", why: "another file is at the database path now" });
+	}
+	if (cow_file() && !cgcow_loaded()) {
+		return record({ flush: "skipped", why: "cgcow not loaded" });
 	}
 	const wait_until = Date.now() + Number(hold_wait);
 	while (write_run_holds()) {
@@ -172,7 +205,8 @@ const open_databases = async (pid: number): Promise<OpenDatabase[]> => {
 		try {
 			const path = await readlink(join(fd_dir, fd));
 			// A deleted file reads "<path> (deleted)", so it never matches.
-			if (basename(path) !== DATABASE_FILENAME) {
+			const name = basename(path);
+			if (name !== DATABASE_FILENAME && !CONTAINER_NAME.test(name)) {
 				continue;
 			}
 			const st = await stat(join(fd_dir, fd), { bigint: true });
@@ -201,9 +235,36 @@ const child_pids = async (pid: number): Promise<number[]> => {
 };
 
 /**
- * The CodeGraph database `pid` or one of its children has open, and the
- * runtime of the process holding it: the CLI may run under a launcher that
- * does not exec. Undefined when neither has one open, or off Linux.
+ * The cgcow preload in `pid`'s NODE_OPTIONS: the absolute path of a module
+ * named `preload.cjs` that it requires. CodeGraph's launcher adds
+ * `--require=<libexec>/cgcow/preload.cjs` when cgcow is installed.
+ */
+const cgcow_preload = async (pid: number): Promise<string | undefined> => {
+	let environ: string;
+	try {
+		environ = await readFile(`/proc/${pid}/environ`, "utf8");
+	} catch {
+		return undefined;
+	}
+	const options =
+		environ
+			.split("\0")
+			.find((entry) => entry.startsWith("NODE_OPTIONS="))
+			?.slice("NODE_OPTIONS=".length) ?? "";
+	for (const [, path] of options.matchAll(
+		/(?:^|\s)(?:--require|-r)(?:=|\s+)(\S+)/g,
+	)) {
+		if (path && isAbsolute(path) && basename(path) === "preload.cjs")
+			return path;
+	}
+	return undefined;
+};
+
+/**
+ * The CodeGraph database `pid` or one of its children has open, the runtime
+ * of the process holding it (the CLI may run under a launcher that does not
+ * exec), and that process's cgcow preload. Undefined when neither has one
+ * open, or off Linux.
  */
 export const find_flush_target = async (
 	pid: number,
@@ -215,7 +276,9 @@ export const find_flush_target = async (
 			continue;
 		}
 		try {
-			return { runtime: await readlink(`/proc/${candidate}/exe`), databases };
+			const runtime = await readlink(`/proc/${candidate}/exe`);
+			const preload = await cgcow_preload(candidate);
+			return preload ? { runtime, preload, databases } : { runtime, databases };
 		} catch {
 			return undefined;
 		}
@@ -243,6 +306,7 @@ export const start_wal_flush = async (target: FlushTarget): Promise<void> => {
 				"nice",
 				"-n19",
 				target.runtime,
+				...(target.preload ? ["--require", target.preload] : []),
 				"-e",
 				WAL_FLUSH_SCRIPT,
 				db.path,
