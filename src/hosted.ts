@@ -153,6 +153,24 @@ const read_capped = async (
 	return Buffer.concat(chunks).toString("utf8");
 };
 
+/**
+ * A decoded JSON value with the token replaced in every string and key, so a
+ * token the reply wrote with JSON escapes (`\u0067hs_…`) goes too.
+ */
+const redact = (value: unknown, token: string): unknown => {
+	if (typeof value === "string") return value.replaceAll(token, REDACTED);
+	if (Array.isArray(value)) return value.map((item) => redact(item, token));
+	if (value && typeof value === "object") {
+		return Object.fromEntries(
+			Object.entries(value).map(([key, item]) => [
+				key.replaceAll(token, REDACTED),
+				redact(item, token),
+			]),
+		);
+	}
+	return value;
+};
+
 /** Posts one query to the service and reads its JSON reply. */
 const post_query = async (
 	target: Target,
@@ -201,7 +219,7 @@ const post_query = async (
 		};
 	}
 	try {
-		const parsed: unknown = JSON.parse(raw.replaceAll(token, REDACTED));
+		const parsed = redact(JSON.parse(raw), token);
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 			return {
 				ok: true,

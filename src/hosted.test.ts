@@ -395,6 +395,10 @@ describe("route_action: hosted token", () => {
 		{ status: 403, body: { state: "refused", reason: `bad ${TOKEN}` } },
 		{ status: 500, body: { error: TOKEN } },
 		{ status: 502, raw: `Authorization: Bearer ${TOKEN}` },
+		{
+			status: 403,
+			raw: `{"state":"refused","reason":"\\u${TOKEN.charCodeAt(0).toString(16).padStart(4, "0")}${TOKEN.slice(1)}"}`,
+		},
 		"hang",
 	] as FakeReply[])("given reply %j: should keep the token out of the text and details", async (reply) => {
 		service.reply = reply;
@@ -414,8 +418,11 @@ describe("route_action: hosted token", () => {
 		expect(saved).toContain("line\n");
 	});
 
-	test("given a raw request whose reply echoes the token: should return the body without it", async () => {
-		service.reply = { status: 403, body: { reason: TOKEN } };
+	test.each([
+		{ status: 403, body: { reason: TOKEN } },
+		{ status: 403, raw: `{"reason":"x","\\u0067${TOKEN.slice(1)}":1}` },
+	] as FakeReply[])("given a raw request whose reply %j echoes the token: should return the body without it", async (reply) => {
+		service.reply = reply;
 		expect(JSON.stringify(await request_hosted(CALL))).not.toContain(TOKEN);
 	});
 });
