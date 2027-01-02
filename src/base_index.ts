@@ -111,6 +111,7 @@ export async function run_with_base(
 	const result = await run_codegraph(args, cwd, signal, report);
 	return {
 		...result,
-		stdout_head: `CodeGraph installed the central base index for ${listed.root} before this call.\n${result.stdout_head}`,
+		// Another call's init can install the base first; this init then finds it.
+		stdout_head: `CodeGraph found no index for ${listed.root}; the checkout now has its repository's central base index.\n${result.stdout_head}`,
 	};
 }
