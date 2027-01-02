@@ -8,6 +8,8 @@ import type {
 	ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { DESCRIPTORS } from "./descriptors";
+import { wants_hosted } from "./hosted";
+import { parse_github_repo } from "./hosted_git";
 import { UNSUPPORTED } from "./unsupported";
 
 /**
@@ -52,6 +54,18 @@ type PiRenderContext = {
 const format_part = (part: string): string =>
 	part.includes(" ") ? `"${part}"` : part;
 
+/**
+ * The hosted target's repository as `owner/name`, never the raw `repo` value,
+ * which can be a URL with a password in it.
+ */
+const hosted_repo_label = (repo: unknown): string => {
+	if (typeof repo !== "string" || !repo) return "origin";
+	const parsed = parse_github_repo(repo);
+	return parsed
+		? parsed.replace(/^github\.com\//, "")
+		: "(not a GitHub repository)";
+};
+
 /** Renders a CLI-like action preview across Pi and OMP renderer signatures. */
 export const render_call = (...all_args: unknown[]): RenderText => {
 	const args = all_args[0] as Record<string, unknown>;
@@ -72,9 +86,10 @@ export const render_call = (...all_args: unknown[]): RenderText => {
 		return text;
 	}
 
-	const parts = descriptor.build_args?.(args) ?? [
-		descriptor.cli_command || descriptor.render_label.toLowerCase(),
-	];
+	const hosted = wants_hosted(args);
+	const parts = descriptor.build_args?.(
+		hosted ? { ...args, project_path: undefined } : args,
+	) ?? [descriptor.cli_command || descriptor.render_label.toLowerCase()];
 	const segments = [theme.fg("toolTitle", theme.bold("codegraph"))];
 	for (const [index, part] of parts.entries()) {
 		const display = format_part(part);
@@ -85,6 +100,12 @@ export const render_call = (...all_args: unknown[]): RenderText => {
 		} else {
 			segments.push(display);
 		}
+	}
+	if (hosted) {
+		const repo = hosted_repo_label(args.repo);
+		const ref =
+			typeof args.ref === "string" && args.ref ? ` @ ${args.ref}` : "";
+		segments.push(theme.fg("dim", `[hosted ${repo}${ref}]`));
 	}
 	text.setText(segments.join(" "));
 	return text;

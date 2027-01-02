@@ -71,4 +71,21 @@ describe("help page content", () => {
 	test("given help page: should note search renders as codegraph query", () => {
 		expect(help_text).toMatch(RE_SEARCH_QUERY);
 	});
+
+	test("given help page: should explain repo and ref for code that is not checked out", () => {
+		expect(help_text).toContain("## Code you have not checked out");
+		expect(help_text).toContain("`repo`");
+		expect(help_text).toContain("`ref`");
+		expect(help_text).toContain("pr:<N>");
+		expect(help_text).toContain(
+			'codegraph({ action: "callers", symbol: "main", repo: "cybermonklabs/legion", ref: "pr:123" })',
+		);
+	});
+
+	test("given help page: should say a local action reads the index as of its last init, index or sync", () => {
+		expect(help_text).toContain(
+			"- Without `repo` and `ref`, every action runs on the local checkout's index, which shows the code as of its last `init`, `index` or `sync`; edits made after that are not in it.",
+		);
+		expect(help_text).not.toContain("sees your local edits");
+	});
 });

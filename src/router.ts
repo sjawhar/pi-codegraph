@@ -13,6 +13,7 @@ import { resolve } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { DESCRIPTORS } from "./descriptors";
 import { render_help } from "./help";
+import { run_hosted, wants_hosted } from "./hosted";
 import { format_output } from "./output";
 import { run_codegraph } from "./run";
 import { render_unsupported, UNSUPPORTED } from "./unsupported";
@@ -179,6 +180,7 @@ const execute_wired = async (
 			};
 		}
 	}
+	if (wants_hosted(params)) return run_hosted(action, params, signal);
 	const args = descriptor.build_args!(
 		typeof project_path === "string" && project_path
 			? { ...params, project_path: resolve(project_path) }
