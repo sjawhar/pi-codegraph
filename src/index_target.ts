@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	lstat,
 	mkdtemp,
+	open,
 	readFile,
 	realpath,
 	rmdir,
@@ -148,12 +149,29 @@ function initialized_directory(
 		const worker = new Worker(
 			`
 			const { parentPort, workerData } = require("node:worker_threads");
+			const { closeSync, openSync, readSync } = require("node:fs");
 			const { DatabaseSync } = require("node:sqlite");
 			const { join } = require("node:path");
+			// A cgcow pointer names the container that holds the index. A SQLite
+			// without the cgcow layer reads it as "file is not a database" (26).
+			const cow_pointer = (path) => {
+				let fd;
+				try {
+					fd = openSync(path, "r");
+					const head = Buffer.alloc(16);
+					return readSync(fd, head, 0, 16, 0) === 16 && head.toString("latin1") === "CGCOW-POINTER-1\\n";
+				} catch {
+					return false;
+				} finally {
+					if (fd !== undefined) closeSync(fd);
+				}
+			};
 			const selected = workerData.find((directory) => {
+				const path = join(directory, "codegraph.db");
+				if (cow_pointer(path)) return true;
 				let db;
 				try {
-					db = new DatabaseSync(join(directory, "codegraph.db"), { readOnly: true });
+					db = new DatabaseSync(path, { readOnly: true });
 					return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes'").get());
 				} catch (error) {
 					// A busy or inaccessible SQLite database is an unknown, not a reason to fall back.
@@ -186,7 +204,7 @@ function initialized_directory(
 	});
 }
 
-/** True when `directory` holds a database with CodeGraph's schema, or one it cannot read. */
+/** True when `directory` holds a database with CodeGraph's schema, a cgcow pointer, or a database it cannot read. */
 export async function index_initialized(
 	directory: string,
 	signal: AbortSignal,
@@ -222,10 +240,15 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 			);
 		}
 	}
+	signal.throwIfAborted();
+	const container = db?.isFile()
+		? await cow_container(join(directory, DATABASE))
+		: undefined;
 	for (const file of [
 		DATABASE,
 		`${DATABASE}-wal`,
 		`${DATABASE}-shm`,
+		...(container ? [container, `${container}-wal`, `${container}-shm`] : []),
 		"codegraph.lock",
 		"writer.pid",
 		"rebuild.pid",
@@ -243,6 +266,29 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 		}
 	}
 	return db?.isFile() ?? false;
+}
+
+/**
+ * The container that the cgcow pointer at `path` names, or undefined when
+ * `path` is not a pointer that names a container in cgcow's form (cgcow
+ * refuses to open such a pointer). The base link beside the container is
+ * shared on purpose and is not named here.
+ */
+async function cow_container(path: string) {
+	const head = Buffer.alloc(4096);
+	try {
+		const handle = await open(path, "r");
+		try {
+			await handle.read(head, 0, head.length, 0);
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return undefined;
+	}
+	return /^CGCOW-POINTER-1\n(codegraph\.db\.cgcow-[0-9a-f]{32})\n/.exec(
+		head.toString("latin1"),
+	)?.[1];
 }
 
 function relativize_file_args(args: string[], root: string) {
