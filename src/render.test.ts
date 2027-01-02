@@ -187,6 +187,20 @@ describe("renderCall", () => {
 
 		expect(text).toContain("⟨dim⟩[hosted origin @ main]⟨/dim⟩");
 	});
+
+	test.each([
+		["https://x-access-token:ghs_secret@github.com/o/n.git", "o/n"],
+		["github.com/Owner/Name", "Owner/Name"],
+		["ghs_secret is not a repo", "(not a GitHub repository)"],
+	])("given repo %j: should show %s, never the raw value", (repo, shown) => {
+		const args = { action: "callers", symbol: "main", repo, ref: "main" };
+		const text = render_call(args, mock_theme, make_ctx({ args }))
+			.render(120)
+			.join(" ");
+
+		expect(text).toContain(`⟨dim⟩[hosted ${shown} @ main]⟨/dim⟩`);
+		expect(text).not.toContain("ghs_secret");
+	});
 });
 
 describe("renderResult", () => {

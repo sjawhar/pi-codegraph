@@ -9,6 +9,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { DESCRIPTORS } from "./descriptors";
 import { wants_hosted } from "./hosted";
+import { parse_github_repo } from "./hosted_git";
 import { UNSUPPORTED } from "./unsupported";
 
 /**
@@ -53,6 +54,18 @@ type PiRenderContext = {
 const format_part = (part: string): string =>
 	part.includes(" ") ? `"${part}"` : part;
 
+/**
+ * The hosted target's repository as `owner/name`, never the raw `repo` value,
+ * which can be a URL with a password in it.
+ */
+const hosted_repo_label = (repo: unknown): string => {
+	if (typeof repo !== "string" || !repo) return "origin";
+	const parsed = parse_github_repo(repo);
+	return parsed
+		? parsed.replace(/^github\.com\//, "")
+		: "(not a GitHub repository)";
+};
+
 /** Renders a CLI-like action preview across Pi and OMP renderer signatures. */
 export const render_call = (...all_args: unknown[]): RenderText => {
 	const args = all_args[0] as Record<string, unknown>;
@@ -89,8 +102,7 @@ export const render_call = (...all_args: unknown[]): RenderText => {
 		}
 	}
 	if (hosted) {
-		const repo =
-			typeof args.repo === "string" && args.repo ? args.repo : "origin";
+		const repo = hosted_repo_label(args.repo);
 		const ref =
 			typeof args.ref === "string" && args.ref ? ` @ ${args.ref}` : "";
 		segments.push(theme.fg("dim", `[hosted ${repo}${ref}]`));
