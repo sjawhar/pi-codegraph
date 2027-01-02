@@ -158,6 +158,28 @@ const workflow_examples = (): string => {
 	].join("\n");
 };
 
+const hosted_section = (): string => {
+	const actions = Object.values(DESCRIPTORS)
+		.filter((desc) => desc.optional.includes("repo"))
+		.map((desc) => `\`${desc.action}\``)
+		.join(", ");
+	return [
+		"## Code you have not checked out",
+		"",
+		`${actions} take \`repo\` and \`ref\` to ask the hosted CodeGraph service about pushed code, with no clone:`,
+		"",
+		"- `repo`: a GitHub repository as `owner/name`. Without `repo`, `ref` queries the repository of the local checkout's `origin`.",
+		"- `ref`: a branch, `pr:<N>` for a pull request head, or a commit SHA; default the repository's default branch.",
+		"- The answer starts with one line naming the repository, commit and ref. Your own GitHub credential (`git credential fill`) must be able to clone the repository.",
+		"- Without `repo` and `ref`, every action runs on the local checkout and sees your local edits.",
+		"",
+		"```",
+		'codegraph({ action: "callers", symbol: "main", repo: "cybermonklabs/legion", ref: "pr:123" })',
+		"```",
+		"",
+	].join("\n");
+};
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -180,6 +202,8 @@ export const render_help = (): string => {
 		decision_tree(),
 		"",
 		supported_reference(),
+		"",
+		hosted_section(),
 		"",
 		unsupported_reference(),
 		"",

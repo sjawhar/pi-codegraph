@@ -105,6 +105,23 @@ describe("codegraph tool registration contract", () => {
 			expect(joined).toContain(action);
 		}
 	});
+
+	test("given codegraph tool: should offer optional repo and ref parameters for code that is not checked out", () => {
+		const { pi, registered_tools } = create_mock_pi();
+
+		registerCodegraphExtension(pi);
+
+		const schema = registered_tools.get("codegraph")!.parameters as unknown as {
+			properties: Record<string, { description?: string }>;
+			required?: string[];
+		};
+		expect(schema.properties.repo?.description).toContain("owner/name");
+		expect(schema.properties.repo?.description).toContain("without a clone");
+		expect(schema.properties.ref?.description).toContain("pr:<N>");
+		expect(schema.properties.ref?.description).toContain("default branch");
+		expect(schema.required ?? []).not.toContain("repo");
+		expect(schema.required ?? []).not.toContain("ref");
+	});
 });
 
 describe("codegraph tool action routing", () => {

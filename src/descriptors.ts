@@ -54,7 +54,7 @@ export const DESCRIPTORS: Record<string, ActionDescriptor> = {
 		action: "search",
 		cli_command: "query",
 		required: ["query"],
-		optional: ["limit", "kind", "project_path"],
+		optional: ["limit", "kind", "project_path", "repo", "ref"],
 		render_label: "Search",
 		safety: "safe",
 		build_args: (params) => {
@@ -81,7 +81,7 @@ export const DESCRIPTORS: Record<string, ActionDescriptor> = {
 		action: "explore",
 		cli_command: "explore",
 		required: ["query"],
-		optional: ["max_files", "project_path"],
+		optional: ["max_files", "project_path", "repo", "ref"],
 		render_label: "Explore",
 		safety: "safe",
 		build_args: (params) => {
@@ -112,6 +112,8 @@ export const DESCRIPTORS: Record<string, ActionDescriptor> = {
 			"limit",
 			"symbols_only",
 			"project_path",
+			"repo",
+			"ref",
 		],
 		render_label: "Node",
 		safety: "safe",
@@ -147,7 +149,7 @@ export const DESCRIPTORS: Record<string, ActionDescriptor> = {
 		action: "callers",
 		cli_command: "callers",
 		required: ["symbol"],
-		optional: ["limit", "project_path"],
+		optional: ["limit", "project_path", "repo", "ref"],
 		render_label: "Callers",
 		safety: "safe",
 		build_args: (params) => {
@@ -171,7 +173,7 @@ export const DESCRIPTORS: Record<string, ActionDescriptor> = {
 		action: "callees",
 		cli_command: "callees",
 		required: ["symbol"],
-		optional: ["limit", "project_path"],
+		optional: ["limit", "project_path", "repo", "ref"],
 		render_label: "Callees",
 		safety: "safe",
 		build_args: (params) => {
@@ -202,6 +204,8 @@ export const DESCRIPTORS: Record<string, ActionDescriptor> = {
 			"project_path",
 			"pattern",
 			"no_metadata",
+			"repo",
+			"ref",
 		],
 		render_label: "Files",
 		safety: "safe",
@@ -253,7 +257,7 @@ export const DESCRIPTORS: Record<string, ActionDescriptor> = {
 		action: "impact",
 		cli_command: "impact",
 		required: ["symbol"],
-		optional: ["depth", "project_path"],
+		optional: ["depth", "project_path", "repo", "ref"],
 		render_label: "Impact",
 		safety: "safe",
 		build_args: (params) => {

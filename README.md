@@ -127,6 +127,19 @@ codegraph explore "How is authentication established and propagated?" --max-file
 - `unlock` removes a stale index lock only. It does not stop the holder, remove a live lock, or clean up daemon files.
 - CodeGraph has no SIGTERM handler for `init`, `index` and `sync`, so a stopped write can leave a write-ahead log (`codegraph.db-wal`). On Linux, the extension checks for other CodeGraph writes visible in its process namespace and then checkpoints the log on CodeGraph's own runtime. It copies frames with `PASSIVE` first and limits the `TRUNCATE` lock wait to one second. A process outside that namespace may still be writing, and a busy checkpoint can leave the log in place. Outcomes are recorded in `$XDG_STATE_HOME/pi-codegraph/wal-flush.jsonl` (default `~/.local/state`).
 
+### Code you have not checked out
+
+`search`, `explore`, `node`, `callers`, `callees`, `impact` and `files` take two optional fields that send the call to a hosted CodeGraph query service instead of the local index:
+
+- `repo`: a GitHub repository as `owner/name`. Without `repo`, `ref` alone queries the GitHub repository of the local checkout's first `origin` URL.
+- `ref`: a branch, `pr:<N>` for a pull request head, or a commit SHA. The default is the repository's default branch.
+
+```ts
+codegraph({ action: "callers", symbol: "main", repo: "cybermonklabs/legion", ref: "pr:123" })
+```
+
+The tool sends the same CLI arguments as a local run, without `--path`, to `POST $CODEGRAPH_QUERY_URL/v1/query` (default `http://codegraph-query.engineering.svc.cluster.local:8080`), with the caller's own GitHub token from `git credential fill` as the bearer token; the service answers only for a repository that token can clone. The answer is formatted as a local run's output, below one line that names the repository, the commit (12 hex digits) and the ref; `details.hosted` holds the repository, ref, commit and the SHA-256 of the raw stdout. A repository or ref that is still being indexed, a refusal, or a network error gives one sentence. The request has a 90-second deadline. Without `repo` and `ref`, nothing changes: every action runs locally and sees local edits.
+
 ## Actions
 
 ### Explore and read
@@ -234,6 +247,8 @@ src/
 ├── index.ts        Extension registration and tool schema
 ├── descriptors.ts  Action metadata and CLI argument mapping
 ├── router.ts       Validation, dispatch, and force guard
+├── hosted.ts       Hosted route: repo/ref calls to the CodeGraph query service
+├── hosted_git.ts   GitHub repository of a remote, and the caller's token
 ├── run.ts          Streaming CodeGraph CLI execution
 ├── build_gate.ts   One full build per machine, with memory for it
 ├── memory_headroom.ts  Free memory for one more build, from the cgroup

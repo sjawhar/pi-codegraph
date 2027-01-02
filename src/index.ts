@@ -79,6 +79,18 @@ export default function register_codegraph_extension(pi: ExtensionAPI): void {
 			project_path: Type.Optional(
 				Type.String({ description: "CodeGraph project path (maps to --path)" }),
 			),
+			repo: Type.Optional(
+				Type.String({
+					description:
+						"GitHub repository as owner/name (e.g. cybermonklabs/legion) to query without a clone, from the hosted CodeGraph service. Only for search, explore, node, callers, callees, impact and files. Omit it for the local checkout.",
+				}),
+			),
+			ref: Type.Optional(
+				Type.String({
+					description:
+						"Pushed code to query on the hosted service: a branch name, pr:<N> for a pull request head, or a 40-hex commit SHA. Default: the repository's default branch. Without repo, it queries the GitHub repository of the local checkout's origin.",
+				}),
+			),
 			limit: Type.Optional(Type.Number({ description: "Max results limit" })),
 			kind: Type.Optional(
 				Type.String({ description: "Symbol kind filter for search" }),

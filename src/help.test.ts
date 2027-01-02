@@ -71,4 +71,14 @@ describe("help page content", () => {
 	test("given help page: should note search renders as codegraph query", () => {
 		expect(help_text).toMatch(RE_SEARCH_QUERY);
 	});
+
+	test("given help page: should explain repo and ref for code that is not checked out", () => {
+		expect(help_text).toContain("## Code you have not checked out");
+		expect(help_text).toContain("`repo`");
+		expect(help_text).toContain("`ref`");
+		expect(help_text).toContain("pr:<N>");
+		expect(help_text).toContain(
+			'codegraph({ action: "callers", symbol: "main", repo: "cybermonklabs/legion", ref: "pr:123" })',
+		);
+	});
 });
