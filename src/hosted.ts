@@ -365,17 +365,35 @@ const format_answer = async (
 	};
 };
 
-/** Why an `answered` reply cannot be shown as the answer asked for, if so. */
+/** A ref as a sentence names it. */
+const ref_name = (ref: string): string =>
+	ref ? `ref ${ref}` : "the default branch";
+
+/**
+ * Why an `answered` reply cannot be shown as the answer asked for, if so: it
+ * must name the repository and the ref that were sent (the service echoes the
+ * ref, "" for the default branch), a full commit, stdout and an exit code.
+ */
 const answer_problem = (
 	body: Record<string, unknown>,
-	repo: string,
+	{ repo, ref }: Target,
 ): string | undefined => {
 	const answered_repo = text_of(body.repo);
-	if (answered_repo && answered_repo.toLowerCase() !== repo.toLowerCase()) {
+	if (!answered_repo) {
+		return "The hosted CodeGraph service gave an answer that names no repository.";
+	}
+	if (answered_repo.toLowerCase() !== repo.toLowerCase()) {
 		return `The hosted CodeGraph service answered for ${answered_repo}, not ${repo}.`;
+	}
+	const answered_ref = text_of(body.ref);
+	if (answered_ref !== ref) {
+		return `The hosted CodeGraph service answered for ${ref_name(answered_ref)}, not ${ref_name(ref)}.`;
 	}
 	if (!COMMIT_RE.test(text_of(body.commit))) {
 		return "The hosted CodeGraph service gave an answer that names no commit.";
+	}
+	if (typeof body.stdout !== "string" || !Number.isInteger(body.exitCode)) {
+		return "The hosted CodeGraph service gave an answer without stdout or an exit code.";
 	}
 	return undefined;
 };
@@ -433,7 +451,7 @@ export const run_hosted = async (
 	const reply = await send(target, signal);
 	if (!reply.ok) return sentence(reply.text);
 	if (reply.http_status === 200 && reply.body.state === "answered") {
-		const problem = answer_problem(reply.body, target.repo);
+		const problem = answer_problem(reply.body, target);
 		return problem
 			? sentence(problem)
 			: format_answer(action, reply.body, target);

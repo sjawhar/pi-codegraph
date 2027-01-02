@@ -270,9 +270,29 @@ describe("route_action: hosted refusals and errors", () => {
 			`The hosted CodeGraph service answered for github.com/o/other, not ${REPO}.`,
 		],
 		[
+			"an answer for another ref",
+			{ status: 200, body: answered({ ref: "pr:43" }) },
+			`The hosted CodeGraph service answered for ref pr:43, not ref main.`,
+		],
+		[
+			"an answer that names no repository",
+			{ status: 200, body: answered({ repo: undefined }) },
+			"The hosted CodeGraph service gave an answer that names no repository.",
+		],
+		[
 			"an answer that names no commit",
-			{ status: 200, body: { state: "answered", stdout: "x" } },
+			{ status: 200, body: answered({ commit: "" }) },
 			"The hosted CodeGraph service gave an answer that names no commit.",
+		],
+		[
+			"an answer without an exit code",
+			{ status: 200, body: answered({ exitCode: undefined }) },
+			"The hosted CodeGraph service gave an answer without stdout or an exit code.",
+		],
+		[
+			"an answer without stdout",
+			{ status: 200, body: answered({ stdout: undefined }) },
+			"The hosted CodeGraph service gave an answer without stdout or an exit code.",
 		],
 	] as Array<
 		[string, FakeReply, string]
