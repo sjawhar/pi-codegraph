@@ -4,6 +4,7 @@ import {
 	mkdtempSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,20 +40,21 @@ const padded = (path: string, head: string) => {
 	writeFileSync(path, bytes);
 };
 
+const CONTAINER = "codegraph.db.cgcow-0123456789abcdef0123456789abcdef";
+
 /**
  * An index directory in cgcow's cow mode: the pointer at `codegraph.db`, the
- * container beside it, the size mirror, and a hard link to the base.
+ * container it names beside it, the size mirror, and a hard link to the base.
  */
 const cow_index = (directory: string, base: string) => {
-	const id = "0123456789abcdef0123456789abcdef";
 	mkdirSync(directory, { recursive: true });
 	padded(
 		join(directory, "codegraph.db"),
-		`CGCOW-POINTER-1\ncodegraph.db.cgcow-${id}\n${id}\n`,
+		`CGCOW-POINTER-1\n${CONTAINER}\n${CONTAINER.slice(-32)}\n`,
 	);
-	padded(join(directory, `codegraph.db.cgcow-${id}`), "CGCOW-CONTAINER1");
+	padded(join(directory, CONTAINER), "CGCOW-CONTAINER1");
 	writeFileSync(join(directory, "codegraph.db-wal"), "");
-	linkSync(base, join(directory, `codegraph.db.cgcow-${id}.base`));
+	linkSync(base, join(directory, `${CONTAINER}.base`));
 };
 
 describe("index_initialized()", () => {
@@ -94,6 +96,44 @@ describe.skipIf(process.platform === "win32")(
 			);
 			if (target.alias) await remove_index_alias(target.alias);
 			expect(target.directory).toBe(join(linked, ".codegraph"));
+		});
+
+		test.each([
+			{ part: "container", link: "hard", file: CONTAINER, share: linkSync },
+			{
+				part: "container",
+				link: "symbolic",
+				file: CONTAINER,
+				share: symlinkSync,
+			},
+			{
+				part: "container log",
+				link: "symbolic",
+				file: `${CONTAINER}-wal`,
+				share: symlinkSync,
+			},
+		])("given a cow index whose $part is a $link link to another checkout's: should refuse it as a non-local file", async ({
+			file,
+			share,
+		}) => {
+			const dir = make_dir();
+			const linked = fixture_linked_checkout(dir);
+			const base = join(dir, "store-base.db");
+			fixture_db(base);
+			const index = join(linked, ".codegraph");
+			cow_index(index, base);
+			const other = join(dir, "other-checkout");
+			mkdirSync(other);
+			padded(join(other, file), "CGCOW-CONTAINER1");
+			rmSync(join(index, file), { force: true });
+			share(join(other, file), join(index, file));
+			await expect(
+				prepare_index_target(
+					["sync", linked],
+					dir,
+					new AbortController().signal,
+				),
+			).rejects.toThrow(`non-local file: ${join(index, file)}.`);
 		});
 	},
 );

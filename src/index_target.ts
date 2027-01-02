@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
 	lstat,
 	mkdtemp,
+	open,
 	readFile,
 	realpath,
 	rmdir,
@@ -239,10 +240,15 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 			);
 		}
 	}
+	signal.throwIfAborted();
+	const container = db?.isFile()
+		? await cow_container(join(directory, DATABASE))
+		: undefined;
 	for (const file of [
 		DATABASE,
 		`${DATABASE}-wal`,
 		`${DATABASE}-shm`,
+		...(container ? [container, `${container}-wal`, `${container}-shm`] : []),
 		"codegraph.lock",
 		"writer.pid",
 		"rebuild.pid",
@@ -260,6 +266,29 @@ async function assert_local_data(directory: string, signal: AbortSignal) {
 		}
 	}
 	return db?.isFile() ?? false;
+}
+
+/**
+ * The container that the cgcow pointer at `path` names, or undefined when
+ * `path` is not a pointer that names a container in cgcow's form (cgcow
+ * refuses to open such a pointer). The base link beside the container is
+ * shared on purpose and is not named here.
+ */
+async function cow_container(path: string) {
+	const head = Buffer.alloc(4096);
+	try {
+		const handle = await open(path, "r");
+		try {
+			await handle.read(head, 0, head.length, 0);
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return undefined;
+	}
+	return /^CGCOW-POINTER-1\n(codegraph\.db\.cgcow-[0-9a-f]{32})\n/.exec(
+		head.toString("latin1"),
+	)?.[1];
 }
 
 function relativize_file_args(args: string[], root: string) {
