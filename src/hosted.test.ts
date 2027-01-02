@@ -225,8 +225,14 @@ describe("route_action: hosted refusals and errors", () => {
 		],
 		[
 			"unknown ref",
-			{ status: 404, body: { reason: "unknown ref" } },
-			`The hosted CodeGraph service does not serve ${REPO} (ref main): unknown ref.`,
+			{
+				status: 404,
+				body: {
+					state: "error",
+					reason: "the ref does not exist in the repository",
+				},
+			},
+			`The hosted CodeGraph service has no answer for ${REPO} (ref main): the ref does not exist in the repository.`,
 		],
 		[
 			"bad argv",

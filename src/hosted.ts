@@ -400,7 +400,7 @@ const reply_sentence = (
 		return `The hosted CodeGraph service refused to answer about ${repo}${with_reason(body)}.`;
 	}
 	if (http_status === 404) {
-		return `The hosted CodeGraph service does not serve ${repo} (${ref_label(ref)})${with_reason(body)}.`;
+		return `The hosted CodeGraph service has no answer for ${repo} (${ref_label(ref)})${with_reason(body)}.`;
 	}
 	if (http_status === 400) {
 		return `The hosted CodeGraph service refused these arguments${with_reason(body)}.`;

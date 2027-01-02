@@ -164,7 +164,10 @@ describe("route_action: hosted routing", () => {
 	});
 
 	test("given ref alone in a checkout of a repository the service does not list: should give the service's refusal in one sentence", async () => {
-		service.reply = { status: 404, body: { reason: "unknown repository" } };
+		service.reply = {
+			status: 404,
+			body: { state: "error", reason: "the repository is not served here" },
+		};
 		const dir = checkout("https://github.com/someone/elsewhere.git");
 		const result = await route_action({
 			action: "search",
@@ -173,7 +176,7 @@ describe("route_action: hosted routing", () => {
 			project_path: dir,
 		});
 		expect(text_from(result)).toBe(
-			"The hosted CodeGraph service does not serve github.com/someone/elsewhere (ref main): unknown repository.",
+			"The hosted CodeGraph service has no answer for github.com/someone/elsewhere (ref main): the repository is not served here.",
 		);
 		expect(vi.mocked(run_codegraph)).not.toHaveBeenCalled();
 	});
