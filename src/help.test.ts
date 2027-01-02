@@ -82,9 +82,9 @@ describe("help page content", () => {
 		);
 	});
 
-	test("given help page: should say a local action reads the index as of its last init, index or sync", () => {
+	test("given help page: should say a local action reads symbols and calls as of the last init, index or sync, and source text can be newer", () => {
 		expect(help_text).toContain(
-			"- Without `repo` and `ref`, every action runs on the local checkout's index, which shows the code as of its last `init`, `index` or `sync`; edits made after that are not in it.",
+			"- Without `repo` and `ref`, every action runs on the local checkout. Its index holds symbols and calls as of the last `init`, `index` or `sync`; source text shown can come from the files as they are now.",
 		);
 		expect(help_text).not.toContain("sees your local edits");
 	});
